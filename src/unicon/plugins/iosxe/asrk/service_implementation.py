@@ -6,11 +6,11 @@ dialogs in parallel, preventing standby timeout errors during reload.
 
 import logging
 import warnings
-from time import sleep
+from time import monotonic, sleep
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, ALL_COMPLETED
 
 from unicon.eal.dialogs import Dialog
-from unicon.core.errors import SubCommandFailure
+from unicon.core.errors import EOF, SubCommandFailure
 from unicon.logs import UniconStreamHandler, UNICON_LOG_FORMAT
 from unicon.plugins.generic.statements import custom_auth_statements
 from unicon.plugins.generic.service_implementation import ReloadResult
@@ -169,9 +169,11 @@ class HAReload(IosXEHAReload):
             standby_wait_time = con.settings.POST_HA_RELOAD_CONFIG_SYNC_WAIT
             standby_wait_interval = 50
             standby_sync_try = standby_wait_time // standby_wait_interval + 1
+            standby_deadline = monotonic() + standby_wait_time
+            reconnected_after_reload = False
             for round in range(standby_sync_try):
-                con.standby.spawn.sendline()
                 try:
+                    con.standby.spawn.sendline()
                     con.standby.state_machine.go_to(
                         'any',
                         con.standby.spawn,
@@ -180,6 +182,40 @@ class HAReload(IosXEHAReload):
                         prompt_recovery=self.prompt_recovery,
                         dialog=con.connection_provider.get_connection_dialog()
                     )
+                    break
+                except EOF:
+                    # A console server may close the standby session while the
+                    # RP is booting.  The closed spawn cannot be probed again.
+                    con.log.warning('Standby console closed during reload; '
+                                    'reconnecting both RP consoles')
+                    try:
+                        con.disconnect()
+                    except EOF:
+                        # disconnect() still closes all spawns in its finally
+                        # block when an exit write finds the closed console.
+                        pass
+                    while True:
+                        try:
+                            con.connect()
+                            break
+                        except Exception as reconnect_error:
+                            remaining = standby_deadline - monotonic()
+                            if remaining <= 0:
+                                raise Exception(
+                                    'Reconnecting standby console failed within '
+                                    '{} sec'.format(standby_wait_time)
+                                ) from reconnect_error
+                            con.log.warning('Standby console reconnect failed: '
+                                            '%s; retrying', reconnect_error)
+                            sleep(min(5, remaining))
+                    reconnected_after_reload = True
+                    if reload_creds:
+                        sby_context = con.standby.context.copy()
+                        sby_context.update(cred_list=reload_creds)
+                    else:
+                        sby_context = con.standby.context
+                    # connect() has already discovered both RP states and
+                    # designated the active and standby handles.
                     break
                 except Exception as err:
                     if round == standby_sync_try - 1:
@@ -209,10 +245,11 @@ class HAReload(IosXEHAReload):
                 con.device.api.device_recovery_boot(
                     golden_image=con.device.clean.device_recovery['golden_image'])
                 con.log.info('Successfully booted the device using golden image.')
-            raise SubCommandFailure('Reload failed : {}'.format(err))
+            raise SubCommandFailure('Reload failed : {}'.format(err)) from err
 
-        con.disconnect()
-        con.connect()
+        if not reconnected_after_reload:
+            con.disconnect()
+            con.connect()
 
         # Issue init commands to disable console logging
         exec_commands = con.active.settings.HA_INIT_EXEC_COMMANDS

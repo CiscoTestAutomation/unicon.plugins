@@ -8,6 +8,7 @@ Uses the unicon.plugins.tests.mock.mock_device_ios script to test NXOS plugin.
 __author__ = "Dave Wapstra <dwapstra@cisco.com>"
 
 import os
+import re
 import yaml
 import logging
 import unittest
@@ -19,6 +20,7 @@ from unicon.eal.dialogs import Statement, Dialog
 from unicon.core.errors import SubCommandFailure, StateMachineError, \
     ConnectionError
 from unicon.plugins.tests.mock.mock_device_nxos import MockDeviceTcpWrapperNXOS
+from unicon.plugins.nxos.patterns import NxosPatterns
 from unicon.eal.dialogs import Dialog
 from unicon.mock.mock_device import mockdata_path
 from unicon.plugins.nxos.service_implementation import AttachModuleConsole
@@ -28,6 +30,17 @@ with open(os.path.join(mockdata_path, 'nxos/nxos_mock_data.yaml'), 'rb') as data
 
 unicon.settings.Settings.POST_DISCONNECT_WAIT_SEC = 0
 unicon.settings.Settings.GRACEFUL_DISCONNECT_WAIT_SEC = 0.2
+
+
+class TestNxosConfigPrompt(unittest.TestCase):
+
+    def test_config_prompt_captures_hostname_without_boot_suffix(self):
+        match = re.search(NxosPatterns().config_prompt, 'switch(config)#')
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group('hostname00'), 'switch')
+
+    def test_config_prompt_requires_hostname(self):
+        self.assertIsNone(re.search(NxosPatterns().config_prompt, '(config)#'))
 
 
 class TestNxosPluginConnect(unittest.TestCase):

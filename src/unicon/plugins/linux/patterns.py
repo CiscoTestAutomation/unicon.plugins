@@ -35,7 +35,8 @@ class LinuxPatterns(GenericPatterns):
         #   pod-esa01.cisco.com:testuser 1]
         #   \x1b[37mapc>
         #   \x1b[0;32m[user@host:~] >\x1b[m \x1b[m\x0f
-        self.learn_hostname = r'^.*?({a})?\(?(?P<hostname>[-\w\.]+)\)?\s?([-\w\]/~:\.\d ]+)?([>\$~%#\]]|~/|~\s?:)\s*(\x1b\S+\s?)*$'.format(a=ANSI_REGEX)
+        # Lines starting with '%%' are MOTD/banner boxes, never prompts.
+        self.learn_hostname = r'^(?!%%).*?({a})?\(?(?P<hostname>[-\w\.]+)\)?\s?([-\w\]/~:\.\d ]+)?([>\$~%#\]]|~/|~\s?:)\s*(\x1b\S+\s?)*$'.format(a=ANSI_REGEX)
 
         # shell_prompt pattern will be used by the 'shell' state after lean_hostname matches
         # a known hostname pattern this pattern is set for the shell state at transition
@@ -84,6 +85,7 @@ class LinuxPatterns(GenericPatterns):
         #   #
         #   ~#
         #   ~ :
-        self.prompt = r'^(.*?([>\$~%\]]|\] # |[^#\s]#|~ #|~/|^admin:|^#|~\s?#\s?|~\s?:)\s?(\x1b\S+\s?)*)$'
+        # Lines starting with '%%' are MOTD/banner boxes, never prompts.
+        self.prompt = r'^(?!%%)(.*?([>\$~%\]]|\] # |[^#\s]#|~ #|~/|^admin:|^#|~\s?#\s?|~\s?:)\s?(\x1b\S+\s?)*)$'
 
         self.trex_console = r'^(.*?)(?P<prompt>trex>\s*)$'

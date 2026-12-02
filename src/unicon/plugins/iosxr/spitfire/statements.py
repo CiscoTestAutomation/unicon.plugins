@@ -3,6 +3,7 @@ from unicon.plugins.iosxr.spitfire.patterns import SpitfirePatterns
 from unicon.eal.dialogs import Statement
 
 from unicon.plugins.utils import (
+    _get_creds_to_try,
     get_current_credential,
     common_cred_username_handler,
     common_cred_password_handler,
@@ -25,6 +26,11 @@ def password_handler(spawn, context, session, reuse_current_credential=False):
         credential = get_current_credential(context=context, session=session)
 
     if credential:
+        if not reuse_current_credential and session.get('cred_iter') is None:
+            session['cred_iter'] = iter([
+                name for name in _get_creds_to_try(context)
+                if name != credential
+            ])
         common_cred_password_handler(spawn=spawn,
                                      context=context,
                                      credential=credential,

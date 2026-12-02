@@ -189,6 +189,27 @@ class TestLinuxPluginConnect(unittest.TestCase):
         self.assertEqual(l.is_connected(), True)
         l.disconnect()
 
+    def test_connect_motd_percent_box_not_prompt(self):
+        testbed = """
+        devices:
+          lnx-server:
+            type: linux
+            os: linux
+            connections:
+              defaults:
+                class: unicon.Unicon
+              cli:
+                command: mock_device_cli --os linux --state login_motd_percent_box
+        """
+        tb = loader.load(testbed)
+        l = tb.devices['lnx-server']
+        # Without init commands, a MOTD line matched as the prompt shifts every later output.
+        l.connect(connection_timeout=20, init_exec_commands=[], init_config_commands=[])
+        try:
+            self.assertEqual(l.execute('uname'), '\r\nLinux')
+        finally:
+            l.disconnect()
+
     def test_connect_timeout_error(self):
         testbed = """
         devices:

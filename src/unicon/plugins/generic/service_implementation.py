@@ -55,6 +55,14 @@ from .service_statements import (
 from .statements import disable_enable_transition_statements
 from unicon.plugins.generic.statemachine import config_transition
 
+
+def _copy_error_line(output, pattern):
+    """Return the first output line matching a copy error pattern."""
+    for line in (output or '').splitlines():
+        if re.search(pattern, line):
+            return line.strip()
+    return None
+
 utils = GenericUtils()
 ReloadResult = collections.namedtuple('ReloadResult', ['result', 'output'])
 
@@ -896,6 +904,10 @@ class Configure(BaseService):
         self.bulk_chunk_sleep = connection.settings.BULK_CONFIG_CHUNK_SLEEP
         self.valid_transition_commands = ['end', 'exit']
         self.valid_transition_states = ['config_pki_hexmode']
+        self.matched_retries = connection.settings.CONFIGURE_MATCHED_RETRIES
+        self.matched_retry_sleep = (
+            connection.settings.CONFIGURE_MATCHED_RETRY_SLEEP
+        )
         self.state_change_matched_retries = connection.settings.EXECUTE_STATE_CHANGE_MATCH_RETRIES
         self.state_change_matched_retry_sleep = connection.settings.EXECUTE_STATE_CHANGE_MATCH_RETRY_SLEEP
         self.__dict__.update(kwargs)
@@ -1025,7 +1037,11 @@ class Configure(BaseService):
 
         self.result = ''
         if flat_cmd_list:
-            dialog = self.dialog + self.service_dialog(handle=handle, service_dialog=reply)
+            dialog = self.dialog + self.service_dialog(
+                handle=handle,
+                service_dialog=reply,
+                matched_retries=self.matched_retries,
+                matched_retry_sleep=self.matched_retry_sleep)
             # Add all known states to detect state changes.
             for state in sm.states:
                 # The current state is already added by the service_dialog method.
@@ -1258,6 +1274,8 @@ class Configure(BaseService):
 
         # store config_result so it can be returned to the user later
         config_result = self.result
+        self.update_state_from_spawn_match(handle)
+        # goto end state
         output = handle.state_machine.go_to(
             self.end_state,
             handle.spawn,
@@ -1317,6 +1335,22 @@ class Configure(BaseService):
             post_lines.append(line)
 
         return pre_lines, banner_lines, post_lines, banner_delim
+
+    def update_state_from_spawn_match(self, handle):
+        """Refresh current state using the last matched prompt only."""
+        result = handle.spawn.match
+        if not result:
+            return
+
+        lines = result.match_output.splitlines()
+        if not lines:
+            return
+
+        prompt = lines[-1]
+        for state in handle.state_machine.states:
+            if re.search(state.pattern, prompt):
+                handle.state_machine.update_cur_state(state.name)
+                break
 
     def process_dialog_on_handle(self, handle, dialog, timeout, command=None,
                                 recover_echo=True):
@@ -2011,6 +2045,10 @@ class Copy(BaseService):
                 self.result = dialog.process(spawn,
                                              context=copy_context,
                                              timeout=timeout)
+                retry_error = _copy_error_line(
+                    self.result.match_output, self.copy_pat.copy_retry_message)
+                if retry_error:
+                    raise CopyBadNetworkError(retry_error)
             except CopyBadNetworkError as err:
                 try:
                     # copy_retry_message pattern only trims part of buffer
@@ -2029,7 +2067,7 @@ class Copy(BaseService):
 
                     con.log.info("Copy failure encountered.  Retrying ...")
                 else:
-                    raise SubCommandFailure("Copy failed", err) from err
+                    raise SubCommandFailure("Copy failed: {}".format(err)) from err
             except TimeoutError as err:
                 # keep TimeoutError separately, as its consuming buffer part
                 # is a best effort and may have different logic later
@@ -2062,6 +2100,10 @@ class Copy(BaseService):
                     pass
                 raise SubCommandFailure("Copy failed", err) from err
             else:
+                copy_error = _copy_error_line(
+                    self.result.match_output, self.copy_pat.copy_error_message)
+                if copy_error:
+                    raise SubCommandFailure("Copy failed: {}".format(copy_error))
                 break
 
         self.result = self.result.match_output
@@ -3325,7 +3367,7 @@ class GuestshellService(BaseService):
 
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, exc_type, exc_value, exc_tb):
             self.conn.log.debug('--- exiting guestshell ---')
             conn = self.conn.active if self.conn.is_ha else self.conn
             conn.state_machine.go_to('enable',
@@ -3343,12 +3385,16 @@ class GuestshellService(BaseService):
             raise AttributeError('%s object has no attribute %s'
                                  % (self.__class__.__name__, attr))
 
+
 class ContextMgrBaseService(BaseService):
     """ Base service to provide a context manager for device states.
+
     Example:
         .. code-block:: python
+
         with device.service() as service:
             service.execute('command')
+
     """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -3358,8 +3404,9 @@ class ContextMgrBaseService(BaseService):
         self.end_state = "enable"
 
     def call_service(self, target=None, **kwargs):
+        handle = self.get_handle(target)
         self.result = self.__class__.ContextMgr(
-            connection=self.connection,
+            connection=handle,
             service=self,
             **kwargs)
 
@@ -3387,12 +3434,30 @@ class ContextMgrBaseService(BaseService):
             return False
 
         def __getattr__(self, attr):
+            missing = object()
+            service_attr = missing
+            if hasattr(self.service, attr):
+                service_attr = getattr(self.service, attr)
+                if callable(service_attr):
+                    # Helpers often use ``self.connection`` internally. Bind
+                    # them to this context's resolved handle without changing
+                    # the shared service instance (which may serve other
+                    # contexts at the same time).
+                    service = copy.copy(self.service)
+                    service.connection = self.conn
+                    service.context = self.conn.context
+                    service.handle = self.conn
+                    return getattr(service, attr)
+
             # check for connection methods
             if hasattr(self.conn, attr):
                 return getattr(self.conn, attr)
             # to support .parse() and other device methods
             elif hasattr(self.conn.device, attr):
                 return getattr(self.conn.device, attr)
+            # expose service-specific helpers without shadowing connection APIs
+            elif service_attr is not missing:
+                return service_attr
             else:
                 raise AttributeError('Device %s and/or connection %s has no attribute %s'
                                     % (self.conn.device, self.conn, attr))

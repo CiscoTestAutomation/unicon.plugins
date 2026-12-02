@@ -702,6 +702,19 @@ login_ssh_delay:
   prompt: "[user@host ~]$ "
   commands: *cmds
 
+login_motd_percent_box:
+  preface:
+    response: |
+      %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+      %%%  This is a helper node.          %%%
+      %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+      Last login: Tue Dec 11 16:01:04 2018 from localhost
+    timing:
+      - 0:3,0
+      - 3:,2
+  prompt: "[user@host ~]$ "
+  commands: *cmds
+
 login_passphrase:
   preface:
     response: |

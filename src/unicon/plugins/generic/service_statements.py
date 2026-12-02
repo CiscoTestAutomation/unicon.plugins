@@ -13,7 +13,7 @@ Description:
 from time import sleep
 
 from unicon.eal.dialogs import Statement
-from unicon.core.errors import (SubCommandFailure, CopyBadNetworkError, )
+from unicon.core.errors import SubCommandFailure
 
 from unicon.plugins.generic.service_patterns import ReloadPatterns, \
     PingPatterns, TraceroutePatterns, CopyPatterns, HaReloadPatterns, \
@@ -186,15 +186,6 @@ def copy_overwrite_handler(spawn, context):
         spawn.send('n')
     else:
         spawn.send('y')
-
-def copy_error_handler(context, retry=False):
-    if retry:
-        raise CopyBadNetworkError("Copy bad network or connectivity message found: %s"
-                              % copy_retry_message.pattern)
-    else:
-        raise SubCommandFailure("Copy error message found :  %s"
-                                % copy_error_message.pattern)
-
 
 def copy_partition_handler(spawn, context):
     if context['partition'] == "0":
@@ -1018,19 +1009,6 @@ copy_complete = Statement(pattern=pat.copy_complete,
                           loop_continue=False,
                           continue_timer=False)
 
-# Set loop_continue to True to ensure dialog waits for copy to complete.
-copy_error_message = Statement(pattern=pat.copy_error_message,
-                               action=copy_error_handler,
-                               args=None,
-                               loop_continue=False,
-                               continue_timer=False)
-
-copy_retry_message = Statement(pattern=pat.copy_retry_message,
-                               action=copy_error_handler,
-                               args={'retry': True},
-                               loop_continue=False,
-                               continue_timer=False)
-
 copy_continue = Statement(pattern=pat.copy_continue,
                           action=send_response,
                           args={'response': 'yes'},
@@ -1061,7 +1039,7 @@ abort_copy_stmt = Statement(pattern=pat.abort_copy,
                             loop_continue=True,
                             continue_timer=False)
 
-copy_statement_list = [copy_retry_message, copy_error_message, source_filename,
+copy_statement_list = [source_filename,
                        copy_file, src_file, hostname, dest_file, dest_directory,
                        host, nx_hostname, partition, config, writeto,
                        file_to_write, username, password, erase_before_copy,

@@ -309,9 +309,10 @@ class StackReload(BaseService):
             # The purpose of this dialog is to manage the initial interaction
             # with the device during the reload process. The dialog handles
             # the startup sequence until the device either displays the ROMMON
-            # prompt or "All switches in the stack have been discovered.
-            # Accelerating discovery" message indicating readiness. At this
-            # point, the dialog exits to proceed with subsequent operations.
+            # prompt or "All switches/chassis in the stack have been
+            # discovered. Accelerating discovery" message indicating readiness.
+            # At this point, the dialog exits to proceed with subsequent
+            # operations.
             # Clear state left by an earlier transition before this dialog.
             con.context.pop('state', None)
             reload_cmd_output = reload_dialog2.process(con.spawn,

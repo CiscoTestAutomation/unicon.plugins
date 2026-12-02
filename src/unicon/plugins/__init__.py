@@ -1,4 +1,4 @@
-__version__ = "26.10"
+__version__ = "26.11"
 
 supported_chassis = [
     'single_rp',

@@ -107,6 +107,9 @@ class GenericPatterns(UniconCorePatterns):
             r"UNIX ERR:tcgetattr:Inappropriate ioctl for device"
             r").*\s*$"
         )
+        self.system_shell_consent_prompt = (
+            r"Are you sure you want to continue\?[ \t]*\[y/n\][ \t]*"
+        )
         self.config_locked = r'Configuration (mode )?(is )?locked|Config mode cannot be entered'
 
         self.config_start = r'Enter configuration commands, one per line\.\s+End with CNTL/Z\.\s*$'

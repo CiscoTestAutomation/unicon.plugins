@@ -132,6 +132,27 @@ def buffer_settled(spawn, wait_time, max_wait_time=None):
     return False
 
 
+def syslog_needs_return(spawn):
+    """Preserve live shell consent before deciding whether to recover a prompt."""
+    consent = list(re.finditer(pat.system_shell_consent_prompt, spawn.buffer))
+    if consent:
+        consent = consent[-1]
+        trailing_lines = spawn.buffer[consent.end():].splitlines()
+        if all(not line.strip() or re.match(pat.syslog_message_pattern, line)
+               for line in trailing_lines):
+            # Remove only the syslogs sharing or following this prompt so
+            # the caller's reply can match on the next dialog iteration.
+            prefix = spawn.buffer[:consent.start()]
+            line_start = max(prefix.rfind('\r'), prefix.rfind('\n')) + 1
+            if re.match(pat.syslog_message_pattern, prefix[line_start:]):
+                prefix = prefix[:line_start]
+            spawn.buffer = prefix + consent.group()
+            return False
+
+    lines = spawn.buffer.rstrip().splitlines()
+    return bool(lines and re.match(pat.syslog_message_pattern, lines[-1]))
+
+
 def syslog_wait_send_return(spawn, session, wait_time=None):
     """Handle syslog messages observed in the buffer.
 
@@ -139,8 +160,9 @@ def syslog_wait_send_return(spawn, session, wait_time=None):
     callback, so settle it immediately across asynchronous chunks, bounded by
     SYSLOG_SETTLE_TIMEOUT. Preserve the existing deferred behavior for other
     syslog matches because their dialogs may need to process intervening
-    output themselves. By default, wait_time uses the connection's SYSLOG_WAIT
-    setting.
+    output themselves. Recheck recovery after settling, since an interactive
+    or device prompt can arrive while this handler is reading.
+    By default, wait_time uses the connection's SYSLOG_WAIT setting.
     """
     if wait_time is None:
         wait_time = spawn.settings.SYSLOG_WAIT
@@ -162,12 +184,13 @@ def syslog_wait_send_return(spawn, session, wait_time=None):
             if buffer_settled(
                     spawn,
                     wait_time,
-                    max_wait_time=spawn.settings.SYSLOG_SETTLE_TIMEOUT):
+                    max_wait_time=spawn.settings.SYSLOG_SETTLE_TIMEOUT) and \
+                    syslog_needs_return(spawn):
                 spawn.sendline()
                 session['syslog_sent_cr'] = True
     elif len(spawn.buffer) == buffer_len:
         if not session.get('syslog_sent_cr', False) and \
-                buffer_settled(spawn, wait_time):
+                buffer_settled(spawn, wait_time) and syslog_needs_return(spawn):
             spawn.sendline()
             session['syslog_sent_cr'] = True
     else:

@@ -1,0 +1,25 @@
+stack_discovery_switches:
+  preface: |
+    Waiting for 120 seconds for other switches to boot
+    #############################################
+    Switch number is 2
+    All switches in the stack have been discovered. Accelerating discovery
+    This software version supports only Smart Licensing as the software licensing mechanism.
+
+  prompt: "Press RETURN to get started!"
+  commands:
+    "":
+      new_state: stack_exec
+
+stack_discovery_chassis:
+  preface: |
+    Waiting for remote chassis to join
+    #############################################
+    Chassis number is 2
+    All chassis in the stack have been discovered. Accelerating discovery
+    This software version supports only Smart Licensing as the software licensing mechanism.
+
+  prompt: "Press RETURN to get started!"
+  commands:
+    "":
+      new_state: stack_exec
