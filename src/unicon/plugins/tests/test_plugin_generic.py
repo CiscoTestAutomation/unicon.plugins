@@ -60,6 +60,19 @@ from unicon.core.errors import (
 )
 
 
+def _mock_device_pythonwarnings():
+    warning_filters = []
+    existing = os.environ.get('PYTHONWARNINGS')
+    if existing:
+        warning_filters.append(existing)
+    warning_filters.extend([
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.misc',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.dsa',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:OpenSSL.crypto',
+    ])
+    return ','.join(warning_filters)
+
+
 unicon.settings.Settings.POST_DISCONNECT_WAIT_SEC=0
 unicon.settings.Settings.GRACEFUL_DISCONNECT_WAIT_SEC=0.2
 
@@ -1738,7 +1751,8 @@ class TestEscapeHandler(unittest.TestCase):
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
@@ -1773,7 +1787,8 @@ Router#"""))
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
@@ -1807,7 +1822,8 @@ Router#"""))
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
