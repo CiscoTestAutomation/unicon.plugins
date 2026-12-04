@@ -8,6 +8,19 @@ from unicon.eal.dialogs import Dialog
 from unicon.mock.mock_device import mockdata_path
 from unicon.core.errors import SubCommandFailure
 
+
+def _mock_device_pythonwarnings():
+    warning_filters = []
+    existing = os.environ.get('PYTHONWARNINGS')
+    if existing:
+        warning_filters.append(existing)
+    warning_filters.extend([
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.misc',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.dsa',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:OpenSSL.crypto',
+    ])
+    return ','.join(warning_filters)
+
 with open(os.path.join(mockdata_path, "hvrp/hvrp_mock_data.yaml"), "rb") as datafile:
     mock_data = yaml.safe_load(datafile.read())
 
@@ -35,6 +48,7 @@ class TestHuaweiVrpPluginConnect(unittest.TestCase):
             start=["mock_device_cli --os hvrp --state connect_ssh"],
             os="hvrp",
             credentials={"default": {"username": "nielsvanhooy", "password": "kpn"}},
+            settings={"ENV": {"PYTHONWARNINGS": _mock_device_pythonwarnings()}},
         )
         c.connect()
         self.assertIn("<ooo-gg-9999zz-99>", c.spawn.match.match_output)

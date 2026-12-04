@@ -41,18 +41,59 @@ from unicon.plugins.generic.service_statements import reload_statement_list, \
     ping_dialog_list, extended_ping_dialog_list, copy_statement_list, \
     ha_reload_statement_list, switchover_statement_list, \
     standby_reset_rp_statement_list, trace_route_dialog_list
-from unicon.plugins.generic.service_patterns import CopyPatterns
+from unicon.plugins.generic.service_patterns import ConfigPatterns, CopyPatterns
 from unicon.utils import AttributeDict, to_plaintext
 from unicon import logs
 from unicon.logs import UniconStreamHandler, UNICON_LOG_FORMAT
 
 from unicon.plugins.generic.utils import GenericUtils
-from .service_statements import execution_statement_list, configure_statement_list
+from .service_statements import (
+    execution_statement_list,
+    configure_statement_list,
+    clear_command_line_handler,
+)
 from .statements import disable_enable_transition_statements
 from unicon.plugins.generic.statemachine import config_transition
 
+
+def _copy_error_line(output, pattern):
+    """Return the first output line matching a copy error pattern."""
+    for line in (output or '').splitlines():
+        if re.search(pattern, line):
+            return line.strip()
+    return None
+
 utils = GenericUtils()
 ReloadResult = collections.namedtuple('ReloadResult', ['result', 'output'])
+
+
+def _first_line_has_corrupt_echo(match_output):
+    """Check only the command echo for raw or terminal-rendered NUL."""
+    first_line = re.split(r'\r\n|\n|\r', match_output or '', maxsplit=1)[0]
+    return '\x00' in first_line or '^@' in first_line
+
+
+def _process_command(dialog, spawn, command, timeout, context,
+                     prompt_recovery, recover_echo=True):
+    """Send a command and retry a corrupt echo at most once."""
+    for attempt in range(2):
+        if attempt:
+            spawn.log.warning(
+                'Command echo corruption detected; clearing input and '
+                'retrying once')
+            clear_command_line_handler(spawn)
+        spawn.sendline(command)
+        match = dialog.process(
+            spawn,
+            timeout=timeout,
+            context=context,
+            prompt_recovery=prompt_recovery,
+        )
+        if (attempt == 0 and recover_echo and match and
+                _first_line_has_corrupt_echo(match.match_output)):
+            continue
+        return match
+
 
 class SwitchoverResult:
     def __init__(self, result, output, **kwargs):
@@ -599,6 +640,8 @@ class Execute(BaseService):
 
     """
 
+    command_echo_statement_list = []
+
     def __init__(self, connection, context, **kwargs):
         # Connection object will have all the received details
         super().__init__(connection, context, **kwargs)
@@ -713,6 +756,9 @@ class Execute(BaseService):
                             matched_retry_sleep=self.state_change_matched_retry_sleep
                         ))
 
+        if con.settings.COMMAND_ECHO_CORRUPTION_RECOVERY:
+            dialog += Dialog(self.command_echo_statement_list)
+
         # store the last used dialog, used by unittest
         self._last_dialog = dialog
 
@@ -736,13 +782,16 @@ class Execute(BaseService):
             message = f"executing command '{command}'"
             super().log_service_call(message)
 
-            con.sendline(command)
             try:
-                dialog_match = dialog.process(
+                self.result = None
+                dialog_match = _process_command(
+                    dialog,
                     con.spawn,
-                    timeout=timeout,
-                    prompt_recovery=self.prompt_recovery,
-                    context=con.context
+                    command,
+                    timeout,
+                    con.context,
+                    self.prompt_recovery,
+                    recover_echo=con.settings.COMMAND_ECHO_CORRUPTION_RECOVERY,
                 )
                 if dialog_match:
                     self.result = dialog_match.match_output
@@ -753,7 +802,8 @@ class Execute(BaseService):
             except UniconBackendDecodeError:
                 pass
             except Exception as err:
-                raise SubCommandFailure("Command execution failed", err) from err
+                raise SubCommandFailure(
+                    "Command execution failed", err) from err
 
             if self.result:
                 output = self.utils.truncate_trailing_prompt(
@@ -837,6 +887,11 @@ class Configure(BaseService):
               output = rtr.configure(cmd)
     """
 
+    command_echo_statement_list = []
+    config_patterns = ConfigPatterns()
+    transaction_lock_pattern = None
+    transaction_lock_handler = None
+
     def __init__(self, connection, context, **kwargs):
         super().__init__(connection, context, **kwargs)
         self.start_state = 'config'
@@ -849,6 +904,10 @@ class Configure(BaseService):
         self.bulk_chunk_sleep = connection.settings.BULK_CONFIG_CHUNK_SLEEP
         self.valid_transition_commands = ['end', 'exit']
         self.valid_transition_states = ['config_pki_hexmode']
+        self.matched_retries = connection.settings.CONFIGURE_MATCHED_RETRIES
+        self.matched_retry_sleep = (
+            connection.settings.CONFIGURE_MATCHED_RETRY_SLEEP
+        )
         self.state_change_matched_retries = connection.settings.EXECUTE_STATE_CHANGE_MATCH_RETRIES
         self.state_change_matched_retry_sleep = connection.settings.EXECUTE_STATE_CHANGE_MATCH_RETRY_SLEEP
         self.__dict__.update(kwargs)
@@ -865,6 +924,27 @@ class Configure(BaseService):
 
         self.utils = ConfigUtils()
 
+    def __call__(self, *args, **kwargs):
+        if not self.transaction_lock_pattern:
+            return super().__call__(*args, **kwargs)
+
+        # Keep context cleanup inside the connection's serialized service lifecycle. BaseService uses a reentrant lock,
+        # so retaining one level here prevents another service from observing transient lock state.
+        self.connection.acquire()
+        try:
+            return super().__call__(*args, **kwargs)
+        finally:
+            try:
+                handle = getattr(self, 'handle', None)
+                if handle is not None:
+                    for key in (
+                            'config_transaction_locked',
+                            'config_transaction_lock_output',
+                            'config_transaction_lock_timeout'):
+                        handle.context.pop(key, None)
+            finally:
+                self.connection.release()
+
     def pre_service(self, *args, **kwargs):
         sm = self.get_sm()
         self.prompt_recovery = kwargs.get('prompt_recovery', False)
@@ -879,6 +959,24 @@ class Configure(BaseService):
 
     def post_service(self, *args, **kwargs):
         pass
+
+    def check_config_lock(self, handle, timeout=None):
+        """Return the configuration lock status, or None if unsupported."""
+        return None
+
+    def _check_transaction_lock(self, handle, match_output):
+        pattern = self.transaction_lock_pattern
+        if pattern and re.search(pattern, match_output, re.IGNORECASE):
+            handle.context['config_transaction_lock_output'] = match_output
+            return True
+        return False
+
+    def _config_mode_from_output(self, output):
+        """Return an IOS-style configuration prompt mode from output."""
+        if not output:
+            return None
+        match = re.search(self.config_patterns.config_mode, output, re.IGNORECASE)
+        return match.group(1).lower() if match else None
 
     def call_service(self,   # noqa: C901
                      command=[],
@@ -900,6 +998,9 @@ class Configure(BaseService):
         sm = self.get_sm()
         handle = self.get_handle(target)
         timeout = timeout or self.timeout
+        if self.transaction_lock_pattern:
+            handle.context.pop('config_transaction_lock_output', None)
+            handle.context['config_transaction_lock_timeout'] = timeout
 
         if allow_state_change is None:
             allow_state_change = con.settings.CONFIGURE_ALLOW_STATE_CHANGE
@@ -916,18 +1017,15 @@ class Configure(BaseService):
             self.error_pattern += append_error_pattern
 
         bulk = self.bulk if bulk is None else bulk
-        bulk_chunk_lines = self.bulk_chunk_lines \
-            if bulk_chunk_lines is None else bulk_chunk_lines
-        bulk_chunk_sleep = self.bulk_chunk_sleep \
-            if bulk_chunk_sleep is None else bulk_chunk_sleep
+        bulk_chunk_lines = self.bulk_chunk_lines if bulk_chunk_lines is None else bulk_chunk_lines
+        bulk_chunk_sleep = self.bulk_chunk_sleep if bulk_chunk_sleep is None else bulk_chunk_sleep
 
         if not isinstance(reply, Dialog):
             raise SubCommandFailure('"reply" must be an instance of Dialog')
 
         def config_state_change(spawn, from_state, sm):
             last_cmd = spawn.last_sent.strip()
-            # check if the last command is not in the list of valid commands and the state is not in the list of valid states
-            # for transition
+            # Check if the last command and state are not in their respective lists of valid transition values.
             if last_cmd not in self.valid_transition_commands and from_state.name not in self.valid_transition_states:
                 invalid_state_change_action(
                     spawn, err_state=from_state, sm=sm)
@@ -939,10 +1037,14 @@ class Configure(BaseService):
 
         self.result = ''
         if flat_cmd_list:
-            dialog = self.dialog + self.service_dialog(handle=handle, service_dialog=reply)
+            dialog = self.dialog + self.service_dialog(
+                handle=handle,
+                service_dialog=reply,
+                matched_retries=self.matched_retries,
+                matched_retry_sleep=self.matched_retry_sleep)
             # Add all known states to detect state changes.
             for state in sm.states:
-                # The current state is already added by the service_dialog method
+                # The current state is already added by the service_dialog method.
                 if state.name != sm.current_state:
                         if allow_state_change:
                             dialog.append(Statement(
@@ -962,91 +1064,218 @@ class Configure(BaseService):
             # Use flattened command list
             pre_lines, banner_lines, post_lines, banner_delim = self.get_banner_lines(flat_cmd_list)
 
-            # Populate context for banner_text_handler only if banner was detected
-            if banner_lines:
-                self.connection.log.info('Banner detected, configuring banners without state detection')
+            max_retries = handle.settings.CONFIG_LOCK_RETRIES
+            retry_sleep = handle.settings.CONFIG_LOCK_RETRY_SLEEP
+            lock_recovery_pending = False
+            transaction_hostname = handle.hostname
+            current_config_mode = 'config'
+            submode_commands = []
 
-                for cmd in pre_lines:
-                    handle.spawn.sendline(cmd)
-                    self.update_hostname_if_needed([cmd])
-                    self.process_dialog_on_handle(handle, dialog, timeout)
+            def record_config_mode(command, transaction_locked, current_mode, commands):
+                """Return the active config mode and commands after a command."""
+                if transaction_locked or handle.context.get('config_session_locked'):
+                    return current_mode, commands
 
-                # Send banner lines
-                for line in banner_lines:
-                    handle.spawn.sendline(line)
-                    time.sleep(0.1)
-                    handle.spawn.read_update_buffer()
-
-                self.process_dialog_on_handle(handle, dialog, timeout)
-
-                # Recursively handle any additional banner blocks in post_lines
-                remaining = post_lines
-                while remaining:
-                    sub_pre, sub_banner, sub_post, sub_delim = self.get_banner_lines(remaining)
-                    for cmd in sub_pre:
-                        handle.spawn.sendline(cmd)
-                        self.update_hostname_if_needed([cmd])
-                        self.process_dialog_on_handle(handle, dialog, timeout)
-                    if sub_banner:
-                        for line in sub_banner:
-                            handle.spawn.sendline(line)
-                            time.sleep(0.1)
-                            handle.spawn.read_update_buffer()
-                        self.process_dialog_on_handle(handle, dialog, timeout)
-                        remaining = sub_post
-                    else:
-                        remaining = None
-
-                if self.commit_cmd:
-                    handle.spawn.sendline(self.commit_cmd)
-                    self.process_dialog_on_handle(handle, dialog, timeout)
-
-            elif bulk:
-                indicator = handle.settings.BULK_CONFIG_END_INDICATOR
-                cmd_lst = list(chain(flat_cmd_list, [indicator]))
-                if bulk_chunk_lines == 0:
-                    chunks = [cmd_lst]
+                new_mode = self._last_config_mode
+                self.connection.log.debug(
+                    'Configuration mode after %r: current_mode=%r, new_mode=%r',
+                    command, current_mode, new_mode)
+                if not new_mode:
+                    return current_mode, commands
+                if new_mode == 'config':
+                    commands = []
+                elif new_mode == current_mode:
+                    # The prompt alone cannot distinguish a context selector
+                    # from a configuration command that remains in the same
+                    # mode. Retain both so replay restores the exact active
+                    # branch without platform-specific command knowledge.
+                    commands.append((command, new_mode))
                 else:
-                    chunks = [cmd_lst[i:i + bulk_chunk_lines]
-                              for i in range(0, len(cmd_lst), bulk_chunk_lines)]
-                for idx, chunk in enumerate(chunks, 1):
-                    chunk_cmd = '\n'.join(chunk)
-                    handle.spawn.sendline(chunk_cmd)
-                    if idx != len(chunks):
-                        sleep(bulk_chunk_sleep)
-                        handle.spawn.read_update_buffer()
+                    # Returning to an ancestor mode abandons any deeper
+                    # branch. Keep every successful command in the retained
+                    # branch so same-prompt context changes are reproducible.
+                    for index in range(len(commands) - 1, -1, -1):
+                        _, mode = commands[index]
+                        if mode == new_mode:
+                            commands = commands[:index + 1]
+                            break
                     else:
-                        try:
-                            handle.spawn.expect([indicator], timeout=timeout,
-                                      trim_buffer=False)
-                            self.result, _, handle.spawn.buffer = \
-                                handle.spawn.buffer.rpartition(indicator)
-                        except Exception as err:
-                            raise SubCommandFailure('Configuration failed',
-                                                    err) from err
-                self.process_dialog_on_handle(handle, dialog, timeout)
-                if self.commit_cmd:
-                    handle.spawn.sendline(self.commit_cmd)
+                        commands.append((command, new_mode))
+                return new_mode, commands
+
+            # Abort discards the pending changes, so retry the full transaction.
+            for retry in range(max_retries + 1):
+                self.result = ''
+                transaction_locked = False
+
+                if lock_recovery_pending:
+                    lock_present = self.check_config_lock(handle, timeout=timeout)
+                    if lock_present is None:
+                        raise SubCommandFailure(
+                            'Configuration transaction lock detected, but this plugin does not support '
+                            'lock-status checking')
+                    if lock_present:
+                        if retry == max_retries:
+                            transaction_output = handle.context.get('config_transaction_lock_output', '')
+                            raise SubCommandFailure(
+                                'Configuration lock remained active after {} retries:\n{}\n{}'.format(
+                                    max_retries, transaction_output, self.config_lock_output))
+                        self.connection.log.warning(
+                            'Configuration lock detected, waiting {} seconds. Retry attempt {}/{}'.format(
+                                retry_sleep, retry, max_retries))
+                        sleep(retry_sleep)
+                        continue
+
+                    handle.state_machine.go_to(
+                        self.start_state,
+                        handle.spawn,
+                        context=handle.context,
+                        prompt_recovery=self.prompt_recovery,
+                        timeout=timeout,
+                        hop_wise=True)
+                    lock_recovery_pending = False
+
+                if self.transaction_lock_pattern:
+                    handle.context['config_transaction_locked'] = False
+
+                # Populate context for banner_text_handler only if banner was detected
+                if banner_lines:
+                    self.connection.log.info('Banner detected, configuring banners without state detection')
+
+                    for cmd in pre_lines:
+                        self.update_hostname_if_needed([cmd])
+                        self.process_dialog_on_handle(
+                            handle, dialog, timeout, command=cmd,
+                            recover_echo=not bulk)
+
+                    # Send banner lines
+                    for line in banner_lines:
+                        handle.spawn.sendline(line)
+                        time.sleep(0.1)
+                        handle.spawn.read_update_buffer()
+
                     self.process_dialog_on_handle(handle, dialog, timeout)
+
+                    # Recursively handle any additional banner blocks in post_lines
+                    remaining = post_lines
+                    while remaining:
+                        sub_pre, sub_banner, sub_post, sub_delim = self.get_banner_lines(remaining)
+                        for cmd in sub_pre:
+                            self.update_hostname_if_needed([cmd])
+                            self.process_dialog_on_handle(
+                                handle, dialog, timeout, command=cmd,
+                                recover_echo=not bulk)
+                        if sub_banner:
+                            for line in sub_banner:
+                                handle.spawn.sendline(line)
+                                time.sleep(0.1)
+                                handle.spawn.read_update_buffer()
+                            self.process_dialog_on_handle(handle, dialog, timeout)
+                            remaining = sub_post
+                        else:
+                            remaining = None
+
+                    if self.commit_cmd:
+                        transaction_locked = self.process_dialog_on_handle(
+                            handle, dialog, timeout, command=self.commit_cmd,
+                            recover_echo=not bulk)
+
+                elif bulk:
+                    indicator = handle.settings.BULK_CONFIG_END_INDICATOR
+                    cmd_lst = list(chain(flat_cmd_list, [indicator]))
+                    if bulk_chunk_lines == 0:
+                        chunks = [cmd_lst]
+                    else:
+                        chunks = [cmd_lst[i:i + bulk_chunk_lines] for i in range(0, len(cmd_lst), bulk_chunk_lines)]
+                    for idx, chunk in enumerate(chunks, 1):
+                        chunk_cmd = '\n'.join(chunk)
+                        handle.spawn.sendline(chunk_cmd)
+                        if idx != len(chunks):
+                            sleep(bulk_chunk_sleep)
+                            handle.spawn.read_update_buffer()
+                        else:
+                            try:
+                                handle.spawn.expect([indicator], timeout=timeout, trim_buffer=False)
+                                self.result, _, handle.spawn.buffer = handle.spawn.buffer.rpartition(indicator)
+                            except Exception as err:
+                                raise SubCommandFailure('Configuration failed', err) from err
+                    self.process_dialog_on_handle(handle, dialog, timeout)
+                    if self.commit_cmd:
+                        handle.spawn.sendline(self.commit_cmd)
+                        transaction_locked = self.process_dialog_on_handle(handle, dialog, timeout)
+                else:
+                    cmds = chain(flat_cmd_list, [self.commit_cmd]) if self.commit_cmd else flat_cmd_list
+                    for cmd in cmds:
+                        self.update_hostname_if_needed([cmd])
+                        transaction_locked = self.process_dialog_on_handle(
+                            handle, dialog, timeout, command=cmd)
+                        current_config_mode, submode_commands = record_config_mode(
+                            cmd, transaction_locked, current_config_mode, submode_commands)
+                        if transaction_locked:
+                            break
+                        # To handle the session
+                        if handle.context.get('config_session_locked'):
+                            settings = self.connection.settings
+                            lock_retry_sleep = settings.CONFIG_LOCK_RETRY_SLEEP
+                            self.connection.log.warning('Config locked, waiting {} seconds'.format(lock_retry_sleep))
+                            sleep(lock_retry_sleep)
+                            config_transition(handle.state_machine, handle.spawn, handle.context)
+                            handle.context['config_session_locked'] = False
+                            # config_transition returns to global configuration
+                            # mode. Replay the saved active submode branch to
+                            # restore the state that preceded the lock.
+                            current_config_mode = 'config'
+                            for submode_cmd, submode_mode in submode_commands:
+                                self.connection.log.debug(
+                                    'Restoring config submode: current_mode=%r, target_mode=%r, command=%r',
+                                    current_config_mode, submode_mode, submode_cmd)
+                                self.update_hostname_if_needed([submode_cmd])
+                                transaction_locked = (
+                                    self.process_dialog_on_handle(
+                                        handle, dialog, timeout,
+                                        command=submode_cmd))
+                                if transaction_locked or handle.context.get('config_session_locked'):
+                                    raise SubCommandFailure(
+                                        'Configuration session locked again '
+                                        'while restoring submode {!r}'
+                                        .format(submode_mode))
+                                current_config_mode = (
+                                    self._last_config_mode or submode_mode)
+                            transaction_locked = self.process_dialog_on_handle(
+                                handle, dialog, timeout, command=cmd)
+                            current_config_mode, submode_commands = record_config_mode(
+                                cmd, transaction_locked, current_config_mode, submode_commands)
+                            if transaction_locked:
+                                break
+
+                if transaction_locked:
+                    if self.transaction_lock_handler is None:
+                        raise SubCommandFailure(
+                            'Configuration transaction lock detected, but no transaction lock handler is configured')
+                    # update_hostname_if_needed() tracks a candidate hostname before commit. Recovery aborts that
+                    # candidate, so restore the running hostname before waiting for end_state.
+                    if handle.hostname != transaction_hostname:
+                        self.connection.hostname = transaction_hostname
+                    self.transaction_lock_handler(
+                        spawn=handle.spawn,
+                        context=handle.context,
+                        state_machine=handle.state_machine,
+                        start_state=self.start_state,
+                        end_state=self.end_state,
+                        initial_output=handle.context['config_transaction_lock_output'])
+                    handle.state_machine.detect_state(handle.spawn, context=handle.context)
+                    lock_recovery_pending = True
+                    continue
+                break
             else:
-                cmds = chain(flat_cmd_list, [self.commit_cmd]) \
-                    if self.commit_cmd else flat_cmd_list
-                for cmd in cmds:
-                    handle.spawn.sendline(cmd)
-                    self.update_hostname_if_needed([cmd])
-                    self.process_dialog_on_handle(handle, dialog, timeout)
-                    # To handle the session
-                    if handle.context.get('config_session_locked'):
-                        self.connection.log.warning('Config locked, waiting {} seconds'.format(
-                            self.connection.settings.CONFIG_LOCK_RETRY_SLEEP))
-                        sleep(self.connection.settings.CONFIG_LOCK_RETRY_SLEEP)
-                        config_transition(handle.state_machine, handle.spawn, handle.context)
-                        handle.context['config_session_locked'] = False
-                        handle.spawn.sendline(cmd)
-                        self.process_dialog_on_handle(handle, dialog, timeout)
+                raise SubCommandFailure(
+                    'Configuration transaction failed after {} lock retries:\n{}'.format(
+                        max_retries, handle.context.get('config_transaction_lock_output', '')))
 
         # store config_result so it can be returned to the user later
         config_result = self.result
+        self.update_state_from_spawn_match(handle)
+        # goto end state
         output = handle.state_machine.go_to(
             self.end_state,
             handle.spawn,
@@ -1107,18 +1336,54 @@ class Configure(BaseService):
 
         return pre_lines, banner_lines, post_lines, banner_delim
 
-    def process_dialog_on_handle(self, handle, dialog, timeout):
+    def update_state_from_spawn_match(self, handle):
+        """Refresh current state using the last matched prompt only."""
+        result = handle.spawn.match
+        if not result:
+            return
+
+        lines = result.match_output.splitlines()
+        if not lines:
+            return
+
+        prompt = lines[-1]
+        for state in handle.state_machine.states:
+            if re.search(state.pattern, prompt):
+                handle.state_machine.update_cur_state(state.name)
+                break
+
+    def process_dialog_on_handle(self, handle, dialog, timeout, command=None,
+                                recover_echo=True):
         try:
-            cmd_result = dialog.process(
-                handle.spawn,
-                timeout=timeout,
-                prompt_recovery=self.prompt_recovery,
-                context=handle.context
-            )
+            if command is None:
+                cmd_result = dialog.process(
+                    handle.spawn,
+                    timeout=timeout,
+                    prompt_recovery=self.prompt_recovery,
+                    context=handle.context,
+                )
+            else:
+                recover_echo = (
+                    recover_echo and
+                    handle.settings.COMMAND_ECHO_CORRUPTION_RECOVERY)
+                if recover_echo:
+                    dialog = dialog + Dialog(self.command_echo_statement_list)
+                cmd_result = _process_command(
+                    dialog,
+                    handle.spawn,
+                    command,
+                    timeout,
+                    handle.context,
+                    self.prompt_recovery,
+                    recover_echo=recover_echo,
+                )
         except StateMachineError:
             raise
         except Exception as err:
             raise SubCommandFailure("Command execution failed", err) from err
+
+        transaction_locked = self._check_transaction_lock(handle, cmd_result.match_output)
+        self._last_config_mode = self._config_mode_from_output(cmd_result.match_output)
 
         cmd_result = self.utils.truncate_trailing_prompt(
             handle.state_machine.get_state(handle.state_machine.current_state),
@@ -1126,7 +1391,7 @@ class Configure(BaseService):
             hostname=handle.hostname,
             result_match=cmd_result)
         self.result += cmd_result
-        if self.result_check_per_command:
+        if self.result_check_per_command and not transaction_locked:
             try:
                 self.get_service_result()
             except SubCommandFailure:
@@ -1135,6 +1400,7 @@ class Configure(BaseService):
                                         handle.spawn,
                                         context=self.context)
                 raise
+        return transaction_locked
 
     def update_hostname_if_needed(self, cmd_list):
         for cmd in cmd_list:
@@ -1779,6 +2045,10 @@ class Copy(BaseService):
                 self.result = dialog.process(spawn,
                                              context=copy_context,
                                              timeout=timeout)
+                retry_error = _copy_error_line(
+                    self.result.match_output, self.copy_pat.copy_retry_message)
+                if retry_error:
+                    raise CopyBadNetworkError(retry_error)
             except CopyBadNetworkError as err:
                 try:
                     # copy_retry_message pattern only trims part of buffer
@@ -1797,7 +2067,7 @@ class Copy(BaseService):
 
                     con.log.info("Copy failure encountered.  Retrying ...")
                 else:
-                    raise SubCommandFailure("Copy failed", err) from err
+                    raise SubCommandFailure("Copy failed: {}".format(err)) from err
             except TimeoutError as err:
                 # keep TimeoutError separately, as its consuming buffer part
                 # is a best effort and may have different logic later
@@ -1830,6 +2100,10 @@ class Copy(BaseService):
                     pass
                 raise SubCommandFailure("Copy failed", err) from err
             else:
+                copy_error = _copy_error_line(
+                    self.result.match_output, self.copy_pat.copy_error_message)
+                if copy_error:
+                    raise SubCommandFailure("Copy failed: {}".format(copy_error))
                 break
 
         self.result = self.result.match_output
@@ -2777,6 +3051,9 @@ class BashService(BaseService):
                     model=device.model,
                     pid=device.pid,
                 ))
+                submodel = getattr(device, 'submodel', None)
+                if submodel:
+                    abstract_args['submodel'] = submodel
                 return self.conn.device.parse(*args, **kwargs)
             else:
                 self.conn.log.warning('No device object, parse method unavailable')
@@ -3090,7 +3367,7 @@ class GuestshellService(BaseService):
 
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, exc_type, exc_value, exc_tb):
             self.conn.log.debug('--- exiting guestshell ---')
             conn = self.conn.active if self.conn.is_ha else self.conn
             conn.state_machine.go_to('enable',
@@ -3108,12 +3385,16 @@ class GuestshellService(BaseService):
             raise AttributeError('%s object has no attribute %s'
                                  % (self.__class__.__name__, attr))
 
+
 class ContextMgrBaseService(BaseService):
     """ Base service to provide a context manager for device states.
+
     Example:
         .. code-block:: python
+
         with device.service() as service:
             service.execute('command')
+
     """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -3123,8 +3404,9 @@ class ContextMgrBaseService(BaseService):
         self.end_state = "enable"
 
     def call_service(self, target=None, **kwargs):
+        handle = self.get_handle(target)
         self.result = self.__class__.ContextMgr(
-            connection=self.connection,
+            connection=handle,
             service=self,
             **kwargs)
 
@@ -3152,12 +3434,30 @@ class ContextMgrBaseService(BaseService):
             return False
 
         def __getattr__(self, attr):
+            missing = object()
+            service_attr = missing
+            if hasattr(self.service, attr):
+                service_attr = getattr(self.service, attr)
+                if callable(service_attr):
+                    # Helpers often use ``self.connection`` internally. Bind
+                    # them to this context's resolved handle without changing
+                    # the shared service instance (which may serve other
+                    # contexts at the same time).
+                    service = copy.copy(self.service)
+                    service.connection = self.conn
+                    service.context = self.conn.context
+                    service.handle = self.conn
+                    return getattr(service, attr)
+
             # check for connection methods
             if hasattr(self.conn, attr):
                 return getattr(self.conn, attr)
             # to support .parse() and other device methods
             elif hasattr(self.conn.device, attr):
                 return getattr(self.conn.device, attr)
+            # expose service-specific helpers without shadowing connection APIs
+            elif service_attr is not missing:
+                return service_attr
             else:
                 raise AttributeError('Device %s and/or connection %s has no attribute %s'
                                     % (self.conn.device, self.conn, attr))

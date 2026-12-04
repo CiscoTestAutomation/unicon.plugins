@@ -10,7 +10,9 @@ import re
 import time
 import logging
 import unittest
-from unittest.mock import Mock, call, patch
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import Mock, MagicMock, call, patch
 from concurrent.futures import ThreadPoolExecutor
 
 multiprocessing = __import__('multiprocessing').get_context('fork')
@@ -19,25 +21,171 @@ from pyats.datastructures import AttrDict
 
 import unicon
 from unicon import Connection
+from unicon.eal.backend.spawn import RawSpawn
 from unicon.eal.dialogs import Dialog, Statement
-from unicon.plugins.utils import sanitize
+from unicon.eal.dialog_processor import SimpleDialogProcessor
+from unicon.eal.utils import ExpectMatch
+from unicon.plugins.utils import AbstractTokenDiscovery, sanitize
 from unicon.plugins.tests.mock.mock_device_ios import MockDeviceTcpWrapperIOS
 from unicon.mock.mock_device import MockDevice, MockDeviceTcpWrapper
-from unicon.plugins.generic.service_implementation import Enable as GenericEnable
-from unicon.plugins.generic.statements import (login_handler, password_handler,
-    passphrase_handler, connection_refused_handler, get_enable_credential_password)
+from unicon.plugins.generic.service_implementation import (
+    Configure as GenericConfigure,
+    ContextMgrBaseService,
+    Enable as GenericEnable,
+    _first_line_has_corrupt_echo,
+    _process_command,
+)
+from unicon.plugins.generic.patterns import GenericPatterns
+from unicon.plugins.generic.service_statements import (
+    clear_command_line_handler,
+)
+from unicon.plugins.generic.statements import (connection_statement_list,
+    enable_secret_handler, login_handler, password_handler,
+    passphrase_handler, connection_refused_handler, enable_password_handler,
+    get_enable_credential_password, bad_password_handler, generic_statements)
 from unicon.plugins.generic.statemachine import config_transition
+from unicon.settings import Settings
 from pyats.topology import loader
 from pyats.topology.credentials import Credentials
 
 
-from unicon.core.errors import (SubCommandFailure, StateMachineError,
-    SpawnInitError, CredentialsExhaustedError, UniconAuthenticationError,
-    ConnectionError )
+from unicon.core.errors import (
+    SubCommandFailure,
+    StateMachineError,
+    SpawnInitError,
+    CredentialsExhaustedError,
+    UniconAuthenticationError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
+def _mock_device_pythonwarnings():
+    warning_filters = []
+    existing = os.environ.get('PYTHONWARNINGS')
+    if existing:
+        warning_filters.append(existing)
+    warning_filters.extend([
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.misc',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.dsa',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:OpenSSL.crypto',
+    ])
+    return ','.join(warning_filters)
 
 
 unicon.settings.Settings.POST_DISCONNECT_WAIT_SEC=0
 unicon.settings.Settings.GRACEFUL_DISCONNECT_WAIT_SEC=0.2
+
+
+class SetupSelectionReplaySpawn(RawSpawn):
+
+    def __init__(self, chunks):
+        settings = Settings()
+        settings.PASSWORD_ATTEMPTS = 3
+        settings.ENABLE_SECRET_MIN_LENGTH = 10
+        settings.TEMP_ENABLE_SECRET = 'SyntheticTempSecret!'
+        settings.EXEC_TIMEOUT = 2
+        super().__init__(
+            'setup-selection-replay',
+            timeout=2,
+            settings=settings,
+            logger=logging.getLogger('setup-selection-replay'),
+            hostname='Router',
+        )
+        self.chunks = deque(chunks)
+        self.sent_inputs = []
+
+    def read_update_buffer(self, size=None):
+        if not self.chunks:
+            return False
+        self.buffer += self.chunks.popleft()
+        return True
+
+    def send(self, command, *args, **kwargs):
+        command = str(command).rstrip('\r\n')
+        if command == '0' or command == 'enable':
+            self.sent_inputs.append(command)
+        else:
+            # Do not retain credentials in the test's recorded interaction.
+            self.sent_inputs.append('temporary_secret')
+        return True
+
+    def sendline(self, command=None):
+        return self.send('' if command is None else command)
+
+
+class TestLearnOsPrompt(unittest.TestCase):
+
+    def setUp(self):
+        self.pattern = re.compile(GenericPatterns().learn_os_prompt)
+
+    def test_shell_and_ios_prompts_still_match(self):
+        for prompt in (
+            '$', 'user@host:~$', 'user@host $', '[user@host ~]$',
+            'Router#', 'Router #', 'Router\t#', 'host ~ #', '[Linux] #',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIsNotNone(self.pattern.match(prompt))
+
+    def test_generated_secret_chunk_is_not_a_prompt(self):
+        for output in (
+            'enable secret 9 $',
+            '2026-10-16 12:00:00 %SYS-5-CONFIG_I: Configured from console by console #',
+        ):
+            with self.subTest(output=output):
+                self.assertIsNone(self.pattern.match(output))
+
+    def test_setup_menu_is_discarded_before_token_discovery_enables(self):
+        spawn = SetupSelectionReplaySpawn([
+            'The following configuration command script was created:\r\n'
+            '\r\nenable secret 9 $',
+            'SYNTHETIC_HASH\r\n!\r\nend\r\n\r\n'
+            '[0] Go to the IOS command prompt without saving this config.\r\n'
+            '[1] Return back to the setup without saving this config.\r\n'
+            '[2] Save this configuration to nvram and exit.\r\n\r\n'
+            'Enter your selection [2]: \r\n',
+            'Router>\r\n',
+            'Router#\r\n',
+        ])
+        context = AttrDict({
+            'credentials': {'default': {'enable_password': 'short'}},
+            'default_cred_name': 'default',
+            'login_creds': ['default'],
+        })
+
+        # Exercise the real handler that selects discard when the configured
+        # enable secret is below the setup minimum.
+        enable_secret_handler(spawn, context, AttrDict())
+        self.assertEqual(context['setup_selection'], 0)
+
+        connection = SimpleNamespace(
+            spawn=spawn,
+            context=context,
+            device=SimpleNamespace(),
+            log=logging.getLogger('setup-selection-replay'),
+            sendline=lambda command=None: spawn.sendline(command),
+            state_machine=SimpleNamespace(
+                get_state=lambda name: SimpleNamespace(
+                    pattern=GenericPatterns().learn_os_prompt
+                )
+            ),
+        )
+        dialog = Dialog(connection_statement_list)
+        dialog.append(Statement(
+            pattern=GenericPatterns().learn_os_prompt,
+            action=None,
+            loop_continue=False,
+            continue_timer=False,
+        ))
+        dialog.process(spawn, context=context, timeout=2)
+
+        discovery = AbstractTokenDiscovery.__new__(AbstractTokenDiscovery)
+        discovery.con = connection
+        discovery.device = connection.device
+        discovery.commands_and_classes = {}
+        discovery.discover_tokens()
+
+        self.assertEqual(spawn.sent_inputs, ['temporary_secret', '0', 'enable'])
 
 
 class TestGenericEnable(unittest.TestCase):
@@ -61,6 +209,131 @@ class TestGenericEnable(unittest.TestCase):
             context=d.context,
             timeout=d.settings.ENABLE_TIMEOUT,
             prompt_recovery=True)
+
+    def test_enable_authentication_error_is_not_wrapped(self):
+        d = Connection(hostname='Router',
+                       start=['mock_device_cli --os ios'],
+                       os='ios')
+        d.spawn = Mock()
+        d.state_machine = Mock()
+        d.state_machine.go_to.side_effect = UniconAuthenticationError(
+            'Bad enable password')
+
+        enable = GenericEnable(d, d.context)
+        enable.pre_service()
+
+        with self.assertRaisesRegex(
+                UniconAuthenticationError, 'Bad enable password'):
+            enable.call_service()
+
+
+class TestContextMgrBaseService(unittest.TestCase):
+
+    def test_service_helper_uses_context_resolved_connection(self):
+        active = Mock(name='active')
+        standby = Mock(name='standby')
+        active.context = {'target': 'active'}
+        standby.context = {'target': 'standby'}
+
+        class Service(ContextMgrBaseService):
+            def configure(self, command):
+                return (self.connection.execute(command), self.context,
+                        self.handle)
+
+        service = object.__new__(Service)
+        service.connection = active
+        service.context = active.context
+        service.handle = active
+        service.get_handle = Mock(return_value=standby)
+        service.call_service(target='standby')
+        context_manager = service.result
+
+        result, context, handle = context_manager.configure('show version')
+
+        service.get_handle.assert_called_once_with('standby')
+        standby.execute.assert_called_once_with('show version')
+        active.execute.assert_not_called()
+        self.assertIs(result, standby.execute.return_value)
+        self.assertIs(context, standby.context)
+        self.assertIs(handle, standby)
+        self.assertIs(service.connection, active)
+        self.assertIs(service.context, active.context)
+        self.assertIs(service.handle, active)
+
+    def test_context_manager_resolves_service_and_connection_attributes(self):
+        connection_context = {'source': 'connection'}
+        service_context = {'source': 'service'}
+        device = SimpleNamespace(parse=lambda *args, **kwargs: 'device parse')
+        connection = SimpleNamespace(
+            context=connection_context,
+            device=device,
+            configure=lambda *args, **kwargs: 'connection configure')
+        service = SimpleNamespace(
+            context=service_context,
+            configure=lambda *args, **kwargs: 'service configure',
+            helper_value='service helper')
+        context_manager = ContextMgrBaseService.ContextMgr(
+            connection=connection,
+            service=service)
+
+        self.assertIs(context_manager.context, connection_context)
+        self.assertEqual(context_manager.configure('line vty'), 'service configure')
+        self.assertEqual(context_manager.parse('show version'), 'device parse')
+        self.assertEqual(context_manager.helper_value, 'service helper')
+
+
+class TestGenericConfigure(unittest.TestCase):
+
+    def test_configure_uses_configure_matched_retry_settings(self):
+        connection = Connection(
+            hostname='Router',
+            start=['mock_device_cli --os ios --state enable'],
+            os='ios',
+            settings={
+                'CONFIGURE_MATCHED_RETRIES': 7,
+                'CONFIGURE_MATCHED_RETRY_SLEEP': 0.25,
+            })
+        service = GenericConfigure(connection, connection.context)
+        handle = Mock()
+        handle.context = {}
+        handle.spawn.match = None
+        handle.settings = connection.settings
+        state_machine = Mock()
+        state_machine.current_state = 'config'
+        state_machine.states = []
+        state_machine.go_to.return_value = ''
+        handle.state_machine = state_machine
+        reply = Dialog([])
+
+        service.get_handle = Mock(return_value=handle)
+        service.get_sm = Mock(return_value=state_machine)
+        service.service_dialog = Mock(return_value=Dialog([]))
+        service.process_dialog_on_handle = Mock(return_value=False)
+        service.update_hostname_if_needed = Mock()
+        service.get_service_result = Mock()
+        service.prompt_recovery = False
+        service._last_config_mode = None
+
+        service.call_service('interface Loopback1', reply=reply)
+
+        service.service_dialog.assert_called_once_with(
+            handle=handle,
+            service_dialog=reply,
+            matched_retries=7,
+            matched_retry_sleep=0.25)
+
+    def test_configure_refreshes_state_from_last_matched_prompt(self):
+        service = object.__new__(GenericConfigure)
+        handle = Mock()
+        handle.spawn.match = AttrDict(
+            match_output='show running-config\r\nRouter(config-if)#')
+        config_state = AttrDict(
+            name='config', pattern=r'^Router\(config-if\)#$')
+        handle.state_machine.states = [config_state]
+
+        service.update_state_from_spawn_match(handle)
+
+        handle.state_machine.update_cur_state.assert_called_once_with('config')
 
 
 class TestPasswordHandler(unittest.TestCase):
@@ -157,6 +430,147 @@ class TestPasswordHandler(unittest.TestCase):
         with self.assertRaises(UniconAuthenticationError):
             for x in range(4):
                 password_handler(self.spawn, self.context, self.session)
+
+class PasswordOkDialogSpawn:
+    """Small spawn double for exercising the Password OK dialog statement."""
+
+    def __init__(self, events=None, initial_buffer='Password OK',
+                 append_prompt_on_send=False):
+        self.buffer = initial_buffer
+        self.events = list(events or [True])
+        self.append_prompt_on_send = append_prompt_on_send
+        self.timeout = 1
+        self.hostname = None
+        self.hostname_mismatch = False
+        self.last_sent = None
+        self.match = ExpectMatch()
+        self.log = Mock()
+        self.settings = SimpleNamespace(
+            ESCAPE_CHAR_CHATTY_TERM_WAIT=0,
+            ESCAPE_CHAR_CHATTY_TERM_WAIT_RETRIES=0,
+            ESCAPE_CHAR_PROMPT_PATTERN=r'^__no_prompt__$',
+            LOGIN_PROMPT=None,
+            PASSWORD_PROMPT=None,
+            ESCAPE_CHAR_PROMPT_COMMANDS=('\r',),
+            ESCAPE_CHAR_PROMPT_WAIT=0,
+            ESCAPE_CHAR_PROMPT_WAIT_RETRIES=1,
+        )
+
+    def read_update_buffer(self):
+        if not self.events:
+            return True
+
+        event = self.events.pop(0)
+        if isinstance(event, tuple):
+            output, delay = event
+            time.sleep(delay)
+            if output:
+                self.buffer += output
+        return event is not False
+
+    def send(self, command):
+        self.last_sent = command
+        if self.append_prompt_on_send:
+            self.buffer += '\nRouter#'
+
+    def match_buffer(self, patterns):
+        for index, pattern in enumerate(patterns):
+            match = pattern.search(self.buffer)
+            if match:
+                self.match.last_match = match
+                self.match.last_match_mode = 're'
+                self.match.match_output = match.group(0)
+                return index
+        return False
+
+    def trim_buffer(self):
+        self.buffer = ''
+
+
+class TestPasswordOkDialog(unittest.TestCase):
+    """Regression coverage for terminal-server Password OK handling."""
+
+    @staticmethod
+    def _process(spawn, statements, timeout=1, context=None):
+        dialog = Dialog(statements)
+        processor = SimpleDialogProcessor(
+            dialog, spawn, context=context or AttrDict(), timeout=timeout)
+        return processor.process()
+
+    def test_password_ok_silent_console_is_bounded(self):
+        # Keep Password OK in the buffer and repeatedly return it as a match.
+        # The connection timer must remain absolute instead of being restarted
+        # by every repeated match.
+        spawn = PasswordOkDialogSpawn(
+            events=[True] + [(None, 0.4)] * 4)
+        started = time.monotonic()
+
+        with self.assertRaises(TimeoutError):
+            self._process(spawn, [generic_statements.password_ok_stmt])
+
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(generic_statements.password_ok_stmt.continue_timer)
+
+    def test_password_ok_followed_by_console_output(self):
+        spawn = PasswordOkDialogSpawn(append_prompt_on_send=True)
+        result = self._process(spawn, [
+            generic_statements.password_ok_stmt,
+            Statement(pattern=r'Router#', loop_continue=False),
+        ])
+
+        self.assertEqual(result.last_match_index, 1)
+
+    def test_password_ok_slow_console_within_timeout(self):
+        spawn = PasswordOkDialogSpawn(events=[
+            True,
+            False,
+            ('\nRouter#', 0.1),
+        ])
+        result = self._process(spawn, [
+            generic_statements.password_ok_stmt,
+            Statement(pattern=r'Router#', loop_continue=False),
+        ])
+
+        self.assertEqual(result.last_match_index, 1)
+
+    def test_bad_password_is_still_authentication_failure(self):
+        spawn = PasswordOkDialogSpawn(initial_buffer='% Bad passwords\n')
+
+        with self.assertRaises(UniconAuthenticationError):
+            self._process(
+                spawn,
+                [generic_statements.bad_password_stmt],
+                context=AttrDict(fallback_creds=[]),
+            )
+
+
+class TestBadPasswordHandler(unittest.TestCase):
+
+    def setUp(self):
+        self.spawn = Mock()
+        self.spawn.__str__ = Mock(return_value='Router')
+        self.context = AttrDict({
+            'default_cred_name': 'default',
+            'login_creds': ['default'],
+            'fallback_creds': ['fallback'],
+        })
+
+    def test_enable_bad_password_raises_authentication_error(self):
+        session = AttrDict(enable_password_attempted=True)
+
+        with self.assertRaisesRegex(
+                UniconAuthenticationError, 'Bad enable password'):
+            bad_password_handler(self.spawn, self.context, session)
+
+        self.assertNotIn('current_credential', session)
+
+    def test_login_bad_password_still_uses_fallback(self):
+        session = AttrDict()
+
+        bad_password_handler(self.spawn, self.context, session)
+
+        self.assertEqual(session.current_credential, 'fallback')
+        self.assertEqual(session.cred_list, ['fallback'])
 
 
 class TestCredentialLoginPasswordHandlers(unittest.TestCase):
@@ -264,6 +678,30 @@ class TestCredentialLoginPasswordHandlers(unittest.TestCase):
                        credentials=self.context.credentials,
                        mit=True)
         d.connect()
+
+    def test_enable_bad_secrets_with_fallback_raises_authentication_error(self):
+        credentials = Credentials({
+            'default': {'username': 'admin', 'password': 'loginpw'},
+            'enable': {'password': 'wrong_enable'},
+            'fallback': {'username': 'backup', 'password': 'fallbackpw'},
+        })
+        d = Connection(
+            hostname='Router',
+            start=[
+                'mock_device_cli --os ios '
+                '--state console_test_enable_bad_secret'
+            ],
+            os='ios',
+            connection_timeout=15,
+            credentials=credentials,
+            fallback_creds=['fallback'],
+            init_exec_commands=[],
+            init_config_commands=[],
+        )
+
+        with self.assertRaisesRegex(
+                UniconAuthenticationError, 'Bad enable password'):
+            d.connect()
 
     def test_enable_password_default_cred_explicit(self):
         credentials = Credentials({
@@ -461,29 +899,259 @@ class TestCredentialLoginPasswordHandlers(unittest.TestCase):
 class TestEnableCredentialSelection(unittest.TestCase):
     """Unit tests for get_enable_credential_password() credential ordering."""
 
-    def _context(self, previous_credential):
+    def _context(self, previous_credential, include_enable=True):
+        credentials = {
+            'terminal_server': {'username': 'ts', 'password': 'tspw'},
+            'default': {'username': 'admin', 'password': 'devpw'},
+            'set_1': {'username': 'fallback1', 'password': 'fallback1pw'},
+            'set_2': {'username': 'fallback2', 'password': 'fallback2pw'},
+        }
+        if include_enable:
+            credentials['enable'] = {'password': 'enablepw'}
+
         return AttrDict({
             'hostname': 'Router',
             'login_creds': ['terminal_server', 'default'],
-            'fallback_creds': ['default'],
+            'fallback_creds': ['set_1', 'set_2'],
             'default_cred_name': 'default',
             'previous_credential': previous_credential,
-            'credentials': Credentials({
-                # terminal server cred has no enable_password
-                'terminal_server': {'username': 'ts', 'password': 'tspw'},
-                # device login cred; its password doubles as the enable secret
-                'default': {'username': 'admin', 'password': 'devpw'},
-                # a generic enable cred with a DIFFERENT password
-                'enable': {'password': 'wrongenpw'},
-            }),
+            'credentials': Credentials(credentials),
         })
 
-    def test_terminal_server_direct_post_prefers_login_credential(self):
-        # TS post reached device prompt: use the login credential's password
-        # instead of the wrong generic 'enable' credential.
+    def test_terminal_server_direct_post_prefers_enable_credential(self):
         context = self._context(previous_credential='terminal_server')
         enable_pw = get_enable_credential_password(context)
+        self.assertEqual(enable_pw, 'enablepw')
+
+    def test_terminal_server_fallback_enable_password_does_not_override_enable(self):
+        context = self._context(previous_credential='set_1')
+        context['credentials']['set_1']['enable_password'] = 'fallbackenablepw'
+
+        enable_pw = get_enable_credential_password(context)
+
+        self.assertEqual(enable_pw, 'enablepw')
+
+    def test_terminal_server_direct_post_prefers_login_over_fallback_creds(self):
+        # No explicit enable credential: the enable secret is supplied by the
+        # login credential that reached the device prompt (default), not the
+        # first bad-password fallback (set_1).
+        context = self._context(
+            previous_credential='terminal_server', include_enable=False)
+        enable_pw = get_enable_credential_password(context)
         self.assertEqual(enable_pw, 'devpw')
+
+    def test_terminal_server_direct_post_uses_fallback_when_no_login_password(self):
+        # Login credentials carry no usable password, so the bad-password
+        # fallback_creds list supplies the enable secret in order (set_1).
+        context = self._context(
+            previous_credential='terminal_server', include_enable=False)
+        context['credentials'] = Credentials({
+            'terminal_server': {'username': 'ts'},
+            'default': {'username': 'admin'},
+            'set_1': {'username': 'fallback1', 'password': 'fallback1pw'},
+            'set_2': {'username': 'fallback2', 'password': 'fallback2pw'},
+        })
+        enable_pw = get_enable_credential_password(context)
+        self.assertEqual(enable_pw, 'fallback1pw')
+
+    def test_normal_login_prefers_enable_credential(self):
+        context = self._context(previous_credential='default')
+        enable_pw = get_enable_credential_password(context)
+        self.assertEqual(enable_pw, 'enablepw')
+
+    def test_logs_selected_credential_name_and_key_without_password(self):
+        context = self._context(previous_credential='terminal_server')
+
+        with self.assertLogs(
+                'unicon.plugins.generic.statements', level=logging.DEBUG) as logs:
+            enable_pw = get_enable_credential_password(context)
+
+        self.assertEqual(enable_pw, 'enablepw')
+        log_output = '\n'.join(logs.output)
+        self.assertIn(
+            "Selected credential 'enable' key 'password' "
+            "for enable password",
+            log_output)
+        self.assertNotIn('enablepw', log_output)
+
+    def test_enable_handler_logs_selection_to_connection_logger(self):
+        context = self._context(previous_credential='terminal_server')
+        spawn = Mock()
+        spawn.settings.PASSWORD_ATTEMPTS = 3
+
+        enable_password_handler(spawn, context, AttrDict())
+
+        spawn.log.debug.assert_called_once_with(
+            "Selected credential '%s' key '%s' for enable password",
+            'enable', 'password')
+        self.assertNotIn('enablepw', spawn.log.debug.call_args.args)
+        spawn.sendline.assert_called_once_with('enablepw')
+
+
+class TestExecuteCommandEchoRecovery(unittest.TestCase):
+
+    def setUp(self):
+        self.spawn = Mock(buffer='')
+        self.spawn.is_readable.return_value = False
+        self.dialog = MagicMock()
+        self.context = AttrDict()
+        self.command = 'show clock'
+        self.success = SimpleNamespace(
+            match_output='show clock\r\n12:00:00 UTC\r\nRouter#')
+
+    def process(self, recover_echo=True):
+        return _process_command(
+            self.dialog, self.spawn, self.command, 5, self.context,
+            prompt_recovery=False, recover_echo=recover_echo)
+
+    def test_first_line_raw_and_rendered_nul(self):
+        for marker in ('\x00', '^@'):
+            for newline in ('\r\n', '\n', '\r'):
+                with self.subTest(marker=repr(marker), newline=repr(newline)):
+                    self.assertTrue(_first_line_has_corrupt_echo(
+                        's' + marker + newline + 'Router#how clock'))
+                    self.assertFalse(_first_line_has_corrupt_echo(
+                        'show clock' + newline + marker))
+        self.assertFalse(_first_line_has_corrupt_echo(None))
+
+    def test_clear_command_line_bounds_buffer_drain(self):
+        self.spawn.is_readable.return_value = True
+        clear_command_line_handler(self.spawn)
+        self.assertEqual(
+            self.spawn.send.call_args_list, [call('\x01'), call('\x0b')])
+        self.assertEqual(self.spawn.is_readable.call_count, 20)
+        self.assertEqual(self.spawn.read_update_buffer.call_count, 22)
+        self.assertEqual(self.spawn.buffer, '')
+
+    def test_clears_input_and_retries_once(self):
+        for marker in ('\x00', '^@'):
+            with self.subTest(marker=repr(marker)):
+                self.spawn.reset_mock()
+                self.spawn.buffer = 'pending console input'
+                self.dialog.process.side_effect = [
+                    SimpleNamespace(match_output='s' + marker + '\r\nRouter#'),
+                    self.success,
+                ]
+                result = self.process()
+                self.assertIs(result, self.success)
+                self.assertEqual(self.spawn.mock_calls, [
+                    call.sendline(self.command),
+                    call.log.warning(
+                        'Command echo corruption detected; clearing input and '
+                        'retrying once'),
+                    call.send('\x01'),
+                    call.read_update_buffer(),
+                    call.is_readable(timeout=0.1),
+                    call.send('\x0b'),
+                    call.read_update_buffer(),
+                    call.is_readable(timeout=0.1),
+                    call.sendline(self.command),
+                ])
+                self.assertEqual(self.spawn.buffer, '')
+
+    def test_ordinary_success_is_single_attempt(self):
+        self.dialog.process.return_value = self.success
+        self.assertIs(self.process(), self.success)
+        self.spawn.sendline.assert_called_once_with(self.command)
+        self.spawn.send.assert_not_called()
+        self.dialog.process.assert_called_once_with(
+            self.spawn, timeout=5, context=self.context,
+            prompt_recovery=False)
+        self.dialog.__add__.assert_not_called()
+
+    def test_marker_in_output_is_not_retried(self):
+        self.dialog.process.return_value = SimpleNamespace(
+            match_output='show clock\r\noutput contains ^@\r\nRouter#')
+        self.process()
+        self.spawn.sendline.assert_called_once_with(self.command)
+        self.spawn.send.assert_not_called()
+
+    def test_ordinary_timeout_is_not_retried(self):
+        self.dialog.process.side_effect = TimeoutError('ordinary timeout')
+        with self.assertRaises(TimeoutError):
+            self.process()
+        self.spawn.sendline.assert_called_once_with(self.command)
+        self.spawn.send.assert_not_called()
+
+    def test_timeout_with_corrupted_buffer_is_not_retried(self):
+        self.spawn.buffer = 's^@\r\nRouter#how clock'
+        self.dialog.process.side_effect = TimeoutError('no dialog result')
+        with self.assertRaises(TimeoutError):
+            self.process()
+        self.spawn.sendline.assert_called_once_with(self.command)
+        self.spawn.send.assert_not_called()
+
+    def test_retry_timeout_is_surfaced(self):
+        self.dialog.process.side_effect = [
+            SimpleNamespace(match_output='s^@\r\nRouter#'),
+            TimeoutError('retry timeout'),
+        ]
+        with self.assertRaisesRegex(TimeoutError, 'retry timeout'):
+            self.process()
+        self.assertEqual(self.spawn.sendline.call_count, 2)
+        self.assertEqual(self.dialog.process.call_count, 2)
+
+    def test_retry_rejection_returned_to_normal_error_check(self):
+        rejected = SimpleNamespace(
+            match_output='show clock\r\n% Invalid input\r\nRouter#')
+        self.dialog.process.side_effect = [
+            SimpleNamespace(match_output='s^@\r\nRouter#'), rejected]
+        self.assertIs(self.process(), rejected)
+        self.assertEqual(self.spawn.sendline.call_count, 2)
+
+    def test_second_corruption_returned_without_third_attempt(self):
+        for marker in ('^@', '\x00'):
+            with self.subTest(marker=repr(marker)):
+                self.spawn.reset_mock()
+                self.dialog.reset_mock()
+                retry_result = SimpleNamespace(
+                    match_output='s' + marker + '\r\nRouter#how clock')
+                self.dialog.process.side_effect = [
+                    SimpleNamespace(match_output='s^@\r\nRouter#'),
+                    retry_result,
+                ]
+                self.assertIs(self.process(), retry_result)
+                self.assertEqual(self.spawn.sendline.call_count, 2)
+                self.assertEqual(self.dialog.process.call_count, 2)
+                self.assertEqual(self.spawn.send.call_args_list, [
+                    call('\x01'), call('\x0b'),
+                ])
+
+    def test_retry_processing_failure_is_surfaced_unchanged(self):
+        failure = SubCommandFailure('retry processing failed')
+        self.dialog.process.side_effect = [
+            SimpleNamespace(match_output='s^@\r\nRouter#'), failure,
+        ]
+        with self.assertRaises(SubCommandFailure) as raised:
+            self.process()
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(self.spawn.sendline.call_count, 2)
+        self.assertEqual(self.dialog.process.call_count, 2)
+
+    def test_disabled_recovery_is_single_attempt(self):
+        self.dialog.process.return_value = SimpleNamespace(
+            match_output='s^@\r\nRouter#how clock')
+        self.process(recover_echo=False)
+        self.spawn.sendline.assert_called_once_with(self.command)
+        self.spawn.send.assert_not_called()
+        self.dialog.__add__.assert_not_called()
+
+    def test_retry_budget_resets_for_each_command(self):
+        self.dialog.process.side_effect = [
+            SimpleNamespace(match_output='s^@\r\nRouter#'), self.success,
+            SimpleNamespace(match_output='s^@\r\nRouter#'), self.success,
+        ]
+        self.process()
+        self.process()
+        self.assertEqual(self.spawn.sendline.call_count, 4)
+
+    def test_input_clear_failure_is_surfaced_without_retry(self):
+        self.dialog.process.return_value = SimpleNamespace(
+            match_output='s^@\r\nRouter#how clock')
+        self.spawn.send.side_effect = RuntimeError('transport closed')
+        with self.assertRaisesRegex(RuntimeError, 'transport closed'):
+            self.process()
+        self.spawn.sendline.assert_called_once_with(self.command)
 
 
 class TestGenericServices(unittest.TestCase):
@@ -1083,7 +1751,8 @@ class TestEscapeHandler(unittest.TestCase):
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
@@ -1118,7 +1787,8 @@ Router#"""))
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
@@ -1152,7 +1822,8 @@ Router#"""))
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()

@@ -9,6 +9,7 @@ Description:
     Module for defining all the Statements and callback required for the
     Current implementation
 """
+import logging
 import re
 from time import sleep
 from datetime import datetime, timedelta
@@ -25,10 +26,13 @@ from unicon.plugins.utils import (
     _get_creds_to_try,
     common_cred_username_handler,
     common_cred_password_handler,
+    select_next_credential,
 )
 
 from unicon.utils import to_plaintext
 from unicon.bases.routers.connection import ENABLE_CRED_NAME
+
+log = logging.getLogger(__name__)
 
 pat = GenericPatterns()
 utils = Utils()
@@ -81,54 +85,117 @@ def buffer_wait(spawn, wait_time):
         current_time = datetime.now()
 
 
-def buffer_settled(spawn, wait_time):
-    """Wait up to wait_time for the buffer to settle.
+def buffer_settled(spawn, wait_time, max_wait_time=None):
+    """Wait for the buffer to settle.
 
     Args:
         wait_time (float): wait time in seconds
+        max_wait_time (float): optional overall settling deadline in seconds
     Returns:
         True/False
 
-    If the buffer is growing, return False immediately,
-    if the buffer did not grow during wait_time,
-    return True.
+    Without max_wait_time, return False immediately when the buffer grows.
+    With max_wait_time, reset the quiet interval after each new chunk and
+    continue until the buffer remains unchanged for wait_time or the overall
+    deadline expires.
     """
-    wait_time = timedelta(seconds=wait_time)
+    quiet_time = timedelta(seconds=wait_time)
     start_time = current_time = datetime.now()
     prev_buf_len = len(spawn.buffer)
-    while (current_time - start_time) < wait_time:
+
+    if max_wait_time is None:
+        while (current_time - start_time) < quiet_time:
+            spawn.read_update_buffer()
+            cur_buf_len = len(spawn.buffer)
+
+            if cur_buf_len > prev_buf_len:
+                return False
+
+            current_time = datetime.now()
+        return True
+
+    deadline = start_time + timedelta(
+        seconds=max(wait_time, max_wait_time)
+    )
+    quiet_start = start_time
+    while current_time < deadline:
         spawn.read_update_buffer()
+        current_time = datetime.now()
         cur_buf_len = len(spawn.buffer)
 
         if cur_buf_len > prev_buf_len:
+            prev_buf_len = cur_buf_len
+            quiet_start = current_time
+        elif (current_time - quiet_start) >= quiet_time:
+            return True
+
+    return False
+
+
+def syslog_needs_return(spawn):
+    """Preserve live shell consent before deciding whether to recover a prompt."""
+    consent = list(re.finditer(pat.system_shell_consent_prompt, spawn.buffer))
+    if consent:
+        consent = consent[-1]
+        trailing_lines = spawn.buffer[consent.end():].splitlines()
+        if all(not line.strip() or re.match(pat.syslog_message_pattern, line)
+               for line in trailing_lines):
+            # Remove only the syslogs sharing or following this prompt so
+            # the caller's reply can match on the next dialog iteration.
+            prefix = spawn.buffer[:consent.start()]
+            line_start = max(prefix.rfind('\r'), prefix.rfind('\n')) + 1
+            if re.match(pat.syslog_message_pattern, prefix[line_start:]):
+                prefix = prefix[:line_start]
+            spawn.buffer = prefix + consent.group()
             return False
 
-        current_time = datetime.now()
-    return True
+    lines = spawn.buffer.rstrip().splitlines()
+    return bool(lines and re.match(pat.syslog_message_pattern, lines[-1]))
 
 
-def syslog_wait_send_return(spawn, session):
+def syslog_wait_send_return(spawn, session, wait_time=None):
     """Handle syslog messages observed in the buffer.
 
-    If a syslog messsage was seen, this handler is executed.
-    Read the buffer, if its growing, return.
-
-    If the buffer is not growing, read updates up to SYSLOG_WAIT
-    and check if in that period the buffer stayed the same.
-    If so, the last message was a syslog message and we want
-    to send a return to get back the prompt. A return is sent
-    and the length of the buffer is stored, another return
-    is sent only if the buffer size changed the next time
-    this handler is called (i.e. another syslog message was received).
+    PnP HTTP-timeout output can arrive after the prompt with no subsequent
+    callback, so settle it immediately across asynchronous chunks, bounded by
+    SYSLOG_SETTLE_TIMEOUT. Preserve the existing deferred behavior for other
+    syslog matches because their dialogs may need to process intervening
+    output themselves. Recheck recovery after settling, since an interactive
+    or device prompt can arrive while this handler is reading.
+    By default, wait_time uses the connection's SYSLOG_WAIT setting.
     """
+    if wait_time is None:
+        wait_time = spawn.settings.SYSLOG_WAIT
+
+    match = getattr(spawn, 'match', None)
+    match_output = getattr(match, 'match_output', '')
+    pnp_http_timeout = isinstance(match_output, str) and re.search(
+        r'^' + pat.pnp_http_timeout_pattern + r'\s*$',
+        match_output,
+        flags=re.M,
+    )
     buffer_len = session.get('buffer_len', 0)
-    if len(spawn.buffer) == buffer_len:
+
+    if pnp_http_timeout:
+        if len(spawn.buffer) != buffer_len:
+            session['syslog_sent_cr'] = False
+
+        if not session.get('syslog_sent_cr', False):
+            if buffer_settled(
+                    spawn,
+                    wait_time,
+                    max_wait_time=spawn.settings.SYSLOG_SETTLE_TIMEOUT) and \
+                    syslog_needs_return(spawn):
+                spawn.sendline()
+                session['syslog_sent_cr'] = True
+    elif len(spawn.buffer) == buffer_len:
         if not session.get('syslog_sent_cr', False) and \
-                buffer_settled(spawn, spawn.settings.SYSLOG_WAIT):
+                buffer_settled(spawn, wait_time) and syslog_needs_return(spawn):
             spawn.sendline()
             session['syslog_sent_cr'] = True
     else:
         session['syslog_sent_cr'] = False
+
     session['buffer_len'] = len(spawn.buffer)
 
 
@@ -240,18 +307,17 @@ def user_access_verification(session):
     session['tacacs_login'] = 1
 
 
-def get_enable_credential_password(context):
-    """ Get the enable password from the credentials.
+def get_enable_credential_password(context, logger=log):
+    """Return the enable password selected from ``context['credentials']``.
 
-    1. If there is a previous credential (the last credential used to respond to
-       a password prompt), use its enable_password member if it exists.
-    2. Otherwise, if the user specified a list of credentials, pick the final one in the list and
-       use its enable_password member if it exists.
-    3. Otherwise, if there is a default credential, use its enable_password member if it exists.
-    4. Otherwise, use the well known "enable" credential, password member if it exists.
-    5. Otherwise, use the default credential "password" member if it exists.
-    6. Otherwise, raise error that no enable password could be found.
-
+    For a direct post to the device prompt, ``password`` on the named
+    ``enable`` credential is checked first.  Remaining fields are checked in
+    this order: ``enable_password`` on the previous, final-login, and default
+    credentials; ``password`` on the named ``enable`` credential for normal
+    connections; for a direct post, ``password`` on the final-login, previous,
+    and fallback credentials; then ``password`` on the default credential.
+    The selected credential name and field key are logged at DEBUG level
+    through ``logger``; the value is never logged.
     """
     credentials = context.get('credentials')
     enable_credential_password = ""
@@ -278,21 +344,31 @@ def get_enable_credential_password(context):
     )
 
     if credentials:
-        enable_pw_checks = [
+        enable_pw_checks = []
+        if direct_post_to_device_prompt and ENABLE_CRED_NAME in credentials:
+            enable_pw_checks.append((ENABLE_CRED_NAME, 'password'))
+        enable_pw_checks.extend([
             (previous_credential, 'enable_password'),
             (final_credential, 'enable_password'),
             (fallback_cred, 'enable_password'),
-        ]
+        ])
+        if (not direct_post_to_device_prompt
+                and ENABLE_CRED_NAME in credentials):
+            enable_pw_checks.append((ENABLE_CRED_NAME, 'password'))
         if direct_post_to_device_prompt:
-            # Try the login credentials' passwords before the generic enable lookup.
+            # Try login passwords before the bad-password fallback_creds list.
+            enable_pw_checks.append((final_credential, 'password'))
+            enable_pw_checks.append((previous_credential, 'password'))
             enable_pw_checks.extend(
                 (credential, 'password') for credential in fallback_creds)
-        enable_pw_checks.append((ENABLE_CRED_NAME, 'password'))
         enable_pw_checks.append((context.get('default_cred_name', ""), 'password'))
         for cred_name, key in enable_pw_checks:
             if cred_name:
                 candidate_enable_pw = credentials.get(cred_name, {}).get(key)
                 if candidate_enable_pw is not None:
+                    logger.debug(
+                        "Selected credential '%s' key '%s' for enable password",
+                        cred_name, key)
                     enable_credential_password = candidate_enable_pw
                     break
         else:
@@ -302,6 +378,11 @@ def get_enable_credential_password(context):
 
 
 def enable_password_handler(spawn, context, session):
+    # Track that this dialog session is authenticating an enable transition.
+    # The bad-password statement is shared with the login dialog, where
+    # fallback credentials are valid, so it needs this context to distinguish
+    # a rejected enable secret from a rejected login password.
+    session['enable_password_attempted'] = True
     if 'password_attempts' not in session:
         session['password_attempts'] = 1
     else:
@@ -309,7 +390,8 @@ def enable_password_handler(spawn, context, session):
     if session.password_attempts > spawn.settings.PASSWORD_ATTEMPTS:
         raise UniconAuthenticationError('Too many enable password retries')
 
-    enable_credential_password = get_enable_credential_password(context=context)
+    enable_credential_password = get_enable_credential_password(
+        context=context, logger=getattr(spawn, 'log', log))
     if enable_credential_password:
         spawn.sendline(enable_credential_password)
     else:
@@ -344,7 +426,8 @@ def enable_secret_handler(spawn, context, session):
     if session.password_attempts > spawn.settings.PASSWORD_ATTEMPTS:
         raise UniconAuthenticationError('Too many enable password retries')
 
-    enable_credential_password = get_enable_credential_password(context=context)
+    enable_credential_password = get_enable_credential_password(
+        context=context, logger=getattr(spawn, 'log', log))
     if enable_credential_password and len(enable_credential_password) >= \
             spawn.settings.ENABLE_SECRET_MIN_LENGTH:
         spawn.sendline(enable_credential_password)
@@ -427,6 +510,15 @@ def password_handler(spawn, context, session):
         spawn.log.info("Sending return after credential '{}'".format(credential))
         spawn.sendline()
 
+    # Advance after every completed cred_list item. A terminal-server login
+    # may land directly at the device prompt without requesting the next
+    # credential, but that next credential must still be retained for relogin.
+    if credential:
+        next_credential = select_next_credential(
+            context=context, session=session, credential=credential)
+        if next_credential:
+            context['previous_credential'] = next_credential
+
 
 def passphrase_handler(spawn, context, session):
     """ Handles SSH passphrase prompt """
@@ -442,6 +534,10 @@ def passphrase_handler(spawn, context, session):
 def bad_password_handler(spawn, context, session):
     """ handles bad password prompt
     """
+    if session.get('enable_password_attempted'):
+        raise UniconAuthenticationError(
+            'Bad enable password sent to device %s' % str(spawn))
+
     # check if there is a fallback credential
     if context['fallback_creds']:
         spawn.log.info('Using fallback credentials for logging in to the device!')
@@ -620,10 +716,14 @@ class GenericStatements():
                                           matched_retries=1,
                                           matched_retry_sleep=1)
 
+        # Recheck for authentication prompts that can arrive immediately
+        # after the press-return banner before sending Return.
         self.press_return_stmt = Statement(pattern=pat.press_return,
                                            action=wait_and_enter, args=None,
                                            loop_continue=True,
-                                           continue_timer=False)
+                                           continue_timer=False,
+                                           matched_retries=1,
+                                           matched_retry_sleep=1)
         self.connection_refused_stmt = \
             Statement(pattern=pat.connection_refused,
                       action=connection_refused_handler,
@@ -688,7 +788,13 @@ class GenericStatements():
                                           action=escape_char_callback,
                                           args=None,
                                           loop_continue=True,
-                                          continue_timer=True,
+                                          # Password OK only confirms that the
+                                          # terminal server accepted the
+                                          # credentials.  It is not device
+                                          # console output and must not restart
+                                          # the connection dialog timeout when
+                                          # it remains in the spawn buffer.
+                                          continue_timer=False,
                                           trim_buffer=False)
         self.more_prompt_stmt = Statement(pattern=pat.more_prompt,
                                           action=more_prompt_handler,

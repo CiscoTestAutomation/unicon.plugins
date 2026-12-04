@@ -268,15 +268,25 @@ The states available to switch to are :
 * enable
 * config
 * bmc
+* aux
 * xr_bash
 * xr_run
 * xr_env
+
+``aux`` is an alias for the internal ``bmc`` state. Use either target to
+select the auxiliary console; the prompt depends on the hardware and software
+version. The reported state remains ``bmc``. Returning to the main console
+detects its restored state before transitioning to the requested target.
+
+Console switching supports Ctrl-O with or without confirmation, with Ctrl-W
+as a fallback. The timeout is shared across console switching, state detection,
+and the transition to the requested state.
 
 ====================    ======================    ========================================
 Argument                Type                      Description
 ====================    ======================    ========================================
 target_state            str                       target state user wants the console at
-timeout                 int (default in None)     timeout in sec for executing commands
+timeout                 int (default is None)     total transition timeout in seconds
 ====================    ======================    ========================================
 
 .. code-block:: python
@@ -284,3 +294,6 @@ timeout                 int (default in None)     timeout in sec for executing c
         device.switchto("xr_env")
         .... some commands that need to be run in xr_env state ....
         device.switchto("enable")
+
+        device.switchto("aux", timeout=30)
+        device.switchto("enable", timeout=30)

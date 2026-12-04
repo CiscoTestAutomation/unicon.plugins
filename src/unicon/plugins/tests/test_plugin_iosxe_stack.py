@@ -10,12 +10,19 @@ from pyats.topology import loader
 
 import unicon
 from unicon import Connection
+from unicon.eal.expect import Spawn
 from unicon.eal.dialogs import Statement, Dialog
 from unicon.eal.utils import ExpectMatch
 from unicon.core.errors import SubCommandFailure
 from unicon.plugins.iosxe.stack.service_implementation import StackReload
+from unicon.plugins.iosxe.stack.statemachine import StackIosXEStateMachine
+from unicon.plugins.iosxe.cat9k.stackwise_virtual import (
+    IosXECat9kStackwiseVirtualRPConnection,
+)
 from unicon.plugins.iosxe.stack.service_statements import (
+    accelarating_discovery,
     stack_press_return,
+    stack_reload_stmt_list_1,
     stack_reload_auth_stmt_list,
     stack_wait_and_enter,
 )
@@ -34,7 +41,58 @@ unicon.settings.Settings.POST_DISCONNECT_WAIT_SEC = 0
 unicon.settings.Settings.GRACEFUL_DISCONNECT_WAIT_SEC = 0
 
 
+def get_stack_connection(state, connection_count=5, **kwargs):
+    md = MockDeviceTcpWrapperIOSXE(
+        hostname='Router', port=0,
+        state=','.join([state] * connection_count), stack=True)
+    md.start()
+    connection = Connection(
+        hostname='Router',
+        start=['telnet 127.0.0.1 {}'.format(port) for port in md.ports[:]],
+        os='iosxe',
+        chassis_type='stack',
+        **kwargs)
+    return md, connection
+
+
 class TestIosXEStackConnect(unittest.TestCase):
+
+    def test_stack_login_with_short_topologies(self):
+        for connection_count in (2, 3):
+            with self.subTest(connection_count=connection_count):
+                md, connection = get_stack_connection(
+                    'stack_login', connection_count=connection_count,
+                    credentials={
+                        'default': {
+                            'username': 'cisco',
+                            'password': 'cisco',
+                        },
+                    })
+                try:
+                    connection.connect()
+                    self.assertEqual(connection.active.alias, 'peer_1')
+                    self.assertEqual(connection.standby.alias, 'peer_2')
+                    output = connection.execute('show switch')
+                    self.assertRegex(output, r'(?m)^\*1\s+Active')
+                    self.assertRegex(output, r'(?m)^ 2\s+Standby')
+                    self.assertNotRegex(output, r'(?m)^[ *]10\s')
+                    if connection_count == 3:
+                        self.assertRegex(output, r'(?m)^ 3\s+Member')
+                finally:
+                    connection.disconnect()
+                    md.stop()
+
+    def test_stack_with_six_members_uses_generated_mac(self):
+        md, connection = get_stack_connection(
+            'stack_enable', connection_count=6)
+        try:
+            connection.connect()
+            output = connection.execute('show switch')
+            self.assertRegex(
+                output, r'(?m)^ 6\s+Member\s+0200\.0000\.0006')
+        finally:
+            connection.disconnect()
+            md.stop()
 
     def test_stack_connect(self):
         md = MockDeviceTcpWrapperIOSXE(hostname='Router', port=0, state='stack_login' + ',stack_login'*4, stack=True)
@@ -54,20 +112,62 @@ class TestIosXEStackConnect(unittest.TestCase):
         d.disconnect()
         md.stop()
 
-    def test_stack_connect2(self):
-        d = Connection(hostname='Router',
-                       start = ['mock_device_cli --os iosxe --state stack_login --hostname Router']*5,
-                       os='iosxe',
-                       chassis_type='stack',
-                       username='cisco',
-                       tacacs_password='cisco',
-                       enable_password='cisco')
-        d.connect()
-        d.execute('term width 0')
-        self.assertEqual(d.spawn.match.match_output, 'term width 0\r\nRouter#')
+    def test_stack_reload_returns_to_config_mode_after_acm_rules(self):
+        md = MockDeviceTcpWrapperIOSXE(
+            hostname='Router', port=0,
+            state='stack_enable,stack_enable,stack_enable', stack=True)
+        md.mockdevice.mock_data['stack_enable']['commands']['acm rules'] = {
+            'new_state': 'stack_rules'}
+        md.mockdevice.mock_data['stack_rules'] = {
+            'prompt': '%N(rules)#',
+            'commands': {
+                'match mode mdt-subscription-mode command no': '',
+                'end': {'new_state': 'stack_enable'},
+            },
+        }
+        md.start()
+        connection = Connection(
+            hostname='Router',
+            start=['telnet 127.0.0.1 {}'.format(port) for port in md.ports],
+            os='iosxe', chassis_type='stack',
+            username='cisco', tacacs_password='cisco',
+            enable_password='cisco',
+            init_config_commands=['no logging console'])
+        connection.settings.STACK_POST_RELOAD_SLEEP = 0
+        connection.settings.STACK_ROMMON_SLEEP = 1
+        connection.settings.POST_RELOAD_WAIT = 1
+        try:
+            connection.connect()
+            connection.configure('match mode mdt-subscription-mode command no',
+                                 rules=True)
+            self.assertEqual(connection.configure.start_state, 'rules')
+            result, output = connection.reload(timeout=30, return_output=True)
+            self.assertTrue(result)
+            self.assertIn('All switches in the stack have been discovered',
+                          output)
+            self.assertEqual(connection.configure.start_state, 'config')
+            self.assertEqual(connection.active.state_machine.current_state,
+                             'enable')
+        finally:
+            connection.disconnect()
+            md.stop()
 
-    def test_stack_connect3(self):
-        md = MockDeviceTcpWrapperIOSXE(hostname='Router', port=0, state='stack_enable' + ',stack_enable'*2, stack=True)
+    def test_stack_connect2(self):
+        md, d = get_stack_connection(
+            'stack_login', username='cisco', tacacs_password='cisco',
+            enable_password='cisco')
+        try:
+            d.connect()
+            d.execute('term width 0')
+            self.assertEqual(d.spawn.match.match_output, 'term width 0\r\nRouter#')
+        finally:
+            d.disconnect()
+            md.stop()
+
+    def test_stack_connect_with_reordered_consoles(self):
+        md = MockDeviceTcpWrapperIOSXE(
+            hostname='Router', port=0,
+            state='stack_enable' + ',stack_enable' * 2, stack=True)
         md.start()
         testbed = '''
             devices:
@@ -91,16 +191,20 @@ class TestIosXEStackConnect(unittest.TestCase):
                     protocol: telnet
                     ip: 127.0.0.1
                     port: {}
-            '''.format(md.ports[0], md.ports[1], md.ports[2])
+            '''.format(md.ports[1], md.ports[0], md.ports[2])
         t = loader.load(testbed)
         d = t.devices.Router
-        d.connect()
-        self.assertTrue(d.active.alias == 'p1')
+        try:
+            d.connect()
+            self.assertEqual(d.active.alias, 'p2')
+            self.assertEqual(d.standby.alias, 'p1')
+            self.assertIs(d._subconnections['p3'], d.p3)
 
-        d.execute('term width 0')
-        d.configure('no logging console')
-        d.disconnect()
-        md.stop()
+            d.execute('term width 0')
+            d.configure('no logging console')
+        finally:
+            d.disconnect()
+            md.stop()
 
     def test_stack_connect4(self):
         md = MockDeviceTcpWrapperIOSXE(hostname='Router', port=0, state='stack_rommon' + ',stack_rommon'*4, stack=True)
@@ -121,14 +225,15 @@ class TestIosXEStackExecute(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.c = Connection(hostname='Router',
-                       start = ['mock_device_cli --os iosxe --state stack_enable --hostname Router']*5,
-                       os='iosxe',
-                       chassis_type='stack',
-                       username='cisco',
-                       tacacs_password='cisco',
-                       enable_password='cisco')
+        cls.md, cls.c = get_stack_connection(
+            'stack_enable', username='cisco', tacacs_password='cisco',
+            enable_password='cisco')
         cls.c.connect()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.c.disconnect()
+        cls.md.stop()
 
     def test_stack_execute_error_pattern(self):
         with self.assertRaises(SubCommandFailure) as err:
@@ -142,84 +247,81 @@ class TestIosXEStackExecute(unittest.TestCase):
 class TestIosXEStackDisableEnable(unittest.TestCase):
 
     def test_disable_enable(self):
-        c = Connection(hostname='Router',
-                       start = ['mock_device_cli --os iosxe --state stack_enable --hostname Router']*5,
-                       os='iosxe',
-                       chassis_type='stack',
-                       username='cisco',
-                       tacacs_password='cisco',
-                       enable_password='cisco')
-        c.connect()
+        md, c = get_stack_connection(
+            'stack_enable', username='cisco', tacacs_password='cisco',
+            enable_password='cisco')
+        try:
+            c.connect()
 
-        r = c.disable()
-        self.assertEqual(c.spawn.match.match_output, 'disable\r\nRouter>')
+            c.disable()
+            self.assertEqual(c.spawn.match.match_output, 'disable\r\nRouter>')
 
-        r = c.enable()
-        self.assertEqual(c.spawn.match.match_output, 'cisco\r\nRouter#')
+            c.enable()
+            self.assertEqual(c.spawn.match.match_output, 'cisco\r\nRouter#')
 
-        r = c.disable(target='standby')
-        self.assertEqual(c.standby.spawn.match.match_output, 'disable\r\nRouter>')
+            c.disable(target='standby')
+            self.assertEqual(c.standby.spawn.match.match_output, 'disable\r\nRouter>')
 
-        r = c.enable(target='standby')
-        self.assertEqual(c.standby.spawn.match.match_output, 'cisco\r\nRouter#')
+            c.enable(target='standby')
+            self.assertEqual(c.standby.spawn.match.match_output, 'cisco\r\nRouter#')
+        finally:
+            c.disconnect()
+            md.stop()
 
 
 class TestIosXEStackConfigure(unittest.TestCase):
     def test_stack_config(self):
-        c = Connection(hostname='Router',
-                       start = ['mock_device_cli --os iosxe --state stack_login --hostname Router']*5,
-                       os='iosxe',
-                       chassis_type='stack',
-                       username='cisco',
-                       tacacs_password='cisco',
-                       enable_password='cisco',
-                       log_buffer=True)
-        c.connect()
+        md, c = get_stack_connection(
+            'stack_login', username='cisco', tacacs_password='cisco',
+            enable_password='cisco', log_buffer=True)
+        try:
+            c.connect()
 
-        c.configure('no logging console', target='standby')
-        c.configure('no logging console', target='peer_3')
-        c.peer_1.configure('no logging console')
+            c.configure('no logging console', target='standby')
+            c.configure('no logging console', target='peer_3')
+            c.peer_1.configure('no logging console')
+        finally:
+            c.disconnect()
+            md.stop()
 
 
 class TestIosXEStackGetRPState(unittest.TestCase):
 
     def test_stack_get_rp_state(self):
-        c = Connection(hostname='Router',
-                       start = ['mock_device_cli --os iosxe --state stack_login --hostname Router']*5,
-                       os='iosxe',
-                       chassis_type='stack',
-                       username='cisco',
-                       tacacs_password='cisco',
-                       enable_password='cisco',
-                       log_buffer=True)
-        c.connect()
+        md, c = get_stack_connection(
+            'stack_login', username='cisco', tacacs_password='cisco',
+            enable_password='cisco', log_buffer=True)
+        try:
+            c.connect()
 
-        r = c.get_rp_state(target='active')
-        self.assertEqual(r, 'ACTIVE')
+            r = c.get_rp_state(target='active')
+            self.assertEqual(r, 'ACTIVE')
 
-        r = c.get_rp_state(target='standby')
-        self.assertEqual(r, 'STANDBY')
+            r = c.get_rp_state(target='standby')
+            self.assertEqual(r, 'STANDBY')
 
-        r = c.get_rp_state(target='peer_1')
-        self.assertEqual(r, 'MEMBER')
+            r = c.get_rp_state(target='peer_1')
+            self.assertEqual(r, 'MEMBER')
+        finally:
+            c.disconnect()
+            md.stop()
 
 
 class TestIosXEStackSwitchover(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.c = Connection(hostname='Router',
-                           start = ['mock_device_cli --os iosxe --state stack_login --hostname Router']*5,
-                           os='iosxe',
-                           chassis_type='stack',
-                           credentials=dict(default=dict(username='cisco', password='cisco')),
-                           log_buffer=True)
+        cls.md, cls.c = get_stack_connection(
+            'stack_login',
+            credentials=dict(default=dict(username='cisco', password='cisco')),
+            log_buffer=True)
         cls.c.connect()
         cls.c.settings.POST_SWITCHOVER_SLEEP = 1
 
     @classmethod
     def tearDownClass(cls):
         cls.c.disconnect()
+        cls.md.stop()
 
     def test_switchover(self):
         self.c.active.context.state = None
@@ -551,6 +653,30 @@ class TestIosXEStackReload(unittest.TestCase):
         d.disconnect()
         md.stop()
 
+    def test_stack_reload_dialog_exits_on_discovery(self):
+        for wording in ('switches', 'chassis'):
+            with self.subTest(discovery=wording):
+                spawn = Spawn(
+                    'mock_device_cli --os iosxe --hostname Router '
+                    '--state stack_discovery_{}'.format(wording))
+                try:
+                    result = Dialog(stack_reload_stmt_list_1).process(
+                        spawn, timeout=5, prompt_recovery=False)
+                    matched = stack_reload_stmt_list_1[result.last_match_index]
+                    self.assertIs(matched, accelarating_discovery)
+                    self.assertFalse(matched.loop_continue)
+                    self.assertIn(
+                        'All {} in the stack have been discovered. '
+                        'Accelerating discovery'.format(wording),
+                        result.match_output)
+                    # The first dialog must exit while the device is still
+                    # waiting for RETURN, before an IOS prompt is available.
+                    spawn.expect(r'Press RETURN to get started!', timeout=5)
+                    spawn.sendline()
+                    spawn.expect(r'Router>', timeout=5)
+                finally:
+                    spawn.close()
+
 class TestIosXEluginBashService(unittest.TestCase):
 
     def test_bash(self):
@@ -578,13 +704,16 @@ class TestIosXEStackUtils(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.c = Connection(hostname='Router',
-                           start = ['mock_device_cli --os iosxe --state stack_login --hostname Router']*5,
-                           os='iosxe',
-                           chassis_type='stack',
-                           credentials=dict(default=dict(username='cisco', password='cisco')),
-                           log_buffer=True)
+        cls.md, cls.c = get_stack_connection(
+            'stack_login',
+            credentials=dict(default=dict(username='cisco', password='cisco')),
+            log_buffer=True)
         cls.c.connect()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.c.disconnect()
+        cls.md.stop()
     
     def test_get_redundancy_details(self):
         su = StackUtils()
@@ -630,6 +759,50 @@ class TestIosXEStackUtils(unittest.TestCase):
 
 
 class TestIosXEStackRommon(unittest.TestCase):
+
+    def _test_svl_rommon(self, standby_prompt, active_prompt):
+        # SVL uses the stack ROMMON state machine and reload fixtures.
+        md = MockDeviceTcpWrapperIOSXE(
+            hostname='Router', port=0, state='stack_enable,stack_enable',
+            stack=True)
+        states = md.mockdevice.mock_data
+        original_prompts = {name: states[name]['prompt']
+                            for name in ('stack_rommon', 'stack_rommon_1')}
+        states['stack_rommon']['prompt'] = standby_prompt
+        states['stack_rommon_1']['prompt'] = active_prompt
+        con = None
+        md.start()
+        try:
+            con = Connection(
+                hostname='Router',
+                start=['telnet 127.0.0.1 {}'.format(port) for port in md.ports],
+                os='iosxe', platform='cat9k', model='c9500',
+                chassis_type='stackwise_virtual',
+                prompt_recovery=False, log_stdout=False)
+            con.connect(init_exec_commands=[], init_config_commands=[])
+            self.assertIsInstance(con, IosXECat9kStackwiseVirtualRPConnection)
+            self.assertIs(con.state_machine_class, StackIosXEStateMachine)
+            self.assertEqual(len(con.subconnections), 2)
+            for subcon in con.subconnections:
+                subcon.prompt_recovery = False
+            con.rommon(rommon_timeout=3)
+            for subcon in con.subconnections:
+                with self.subTest(console=subcon.alias):
+                    self.assertEqual(subcon.state_machine.current_state, 'rommon')
+        finally:
+            try:
+                if con is not None:
+                    con.disconnect()
+            finally:
+                md.stop()
+                for name, prompt in original_prompts.items():
+                    states[name]['prompt'] = prompt
+
+    def test_svl_rommon_switch_prompts(self):
+        self._test_svl_rommon('switch: ', 'switch: ')
+
+    def test_svl_rommon_numbered_prompts(self):
+        self._test_svl_rommon('rommon 1 > ', 'rommon 12 > ')
 
     def test_stack_rommon_mixed_states(self):
         """Test StackRommon pre_service with mixed states (rommon and enable)"""

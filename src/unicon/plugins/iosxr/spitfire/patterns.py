@@ -8,13 +8,15 @@ class SpitfirePatterns(IOSXRPatterns):
         # Always have the first match group (.*?) as this is the data
         # returned as the cli output .
         self.bmc_prompt = \
-            r'^(.*?)root@spitfire-arm:.+?#\s*?$'
+            (r'^(.*?)root@spitfire-arm:[^\r\n]+?#\s*?'
+             r'(?:\[[ \t]*\d+\.\d+\][^\r\n]*(?:[\r\n]+|$))*$')
         self.xr_bash_prompt = \
             r'^(.*?)(?<!XR)\[(ios|%N):.+?\]\$\s*?$'
         self.xr_run_prompt = \
             r'^(.*?)\[node\d_(?:RP[01]|[\d+])_CPU\d:.+?\]\$\s*?$'
         self.bmc_login_prompt = \
-            r'^(.*?)spitfire-arm login:\s*?$'
+            (r'^(.*?)spitfire-arm login:\s*?'
+             r'(?:\[[ \t]*\d+\.\d+\][^\r\n]*(?:[\r\n]+|$))*$')
         self.xr_env_prompt = \
             r'^(.*?)XR\[(ios|%N):(?:~|.+?)\]\$\s*?$'
         self.bad_passwords = \
@@ -29,3 +31,7 @@ class SpitfirePatterns(IOSXRPatterns):
             r'^(.*?)[Dd]o [Yy]ou [Ww]ish [Tt]o [Tt]erminate\?\s*\((Y|y|YES|Yes|yes)\/(N|n|NO|No|no)\)\s*:\s*?$'
 
         self.xr_module_prompt = r'(?m)(.*?)^#\s*$'
+        self.aux_prompt = \
+            r'^(.*?)(?<!XR)\[(ios|%N):.+?\]\$(\s*)?$'
+        self.fpga_switch_confirm = \
+            r'^(.*?)FPGA: Switching console to [^\r\n?]+\?\s*\([Yy]/[Nn]\)'

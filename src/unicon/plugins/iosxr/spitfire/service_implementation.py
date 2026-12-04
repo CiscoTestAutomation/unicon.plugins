@@ -6,7 +6,7 @@ import re
 import logging
 import contextlib
 import collections
-from time import sleep
+from time import monotonic, sleep
 
 from unicon.bases.routers.services import BaseService
 from unicon.core.errors import SubCommandFailure, TimeoutError
@@ -15,6 +15,7 @@ from unicon.plugins.generic.service_implementation import BashService as Generic
 
 from .service_statements import reload_statement_list, reload_statement_list_vty
 from .statements import SpitfireStatements
+from .statemachine import remaining_timeout
 
 from unicon.logs import UniconStreamHandler, UNICON_LOG_FORMAT
 
@@ -61,8 +62,10 @@ class Switchto(BaseService):
             statements.login_stmt
         ])
         timeout = timeout if timeout is not None else self.timeout
+        deadline = monotonic() + timeout
 
         valid_states = [x.name for x in sm.states]
+        valid_states.extend(sm.STATE_ALIASES.keys())
         if target_state not in valid_states:
             con.log.warning(
                 f'{target_state} is not a valid state, ignoring switchto')
@@ -72,16 +75,16 @@ class Switchto(BaseService):
             con.sendline('exit')
             con.state_machine.go_to(['xr_bash', 'xr_run'],
                                     con.spawn,
-                                    context=self.context,
+                                    context=con.context,
                                     hop_wise=False,
-                                    timeout=timeout,
+                                    timeout=remaining_timeout(deadline),
                                     dialog=login_dialog)
 
         con.state_machine.go_to(target_state,
                                 con.spawn,
-                                context=self.context,
+                                context=con.context,
                                 hop_wise=True,
-                                timeout=timeout,
+                                timeout=remaining_timeout(deadline),
                                 dialog=login_dialog)
 
         self.end_state = sm.current_state

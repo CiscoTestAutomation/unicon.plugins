@@ -16,14 +16,17 @@ class StackIosXESwitchoverPatterns(SwitchoverPatterns):
         self.press_return = r'Press RETURN to get started.*'
         self.enable_prompt = IosXEPatterns().enable_prompt
         self.disable_prompt = IosXEPatterns().disable_prompt
-        self.rommon_prompt = r'(.*)switch:\s?$'
+        self.rommon_prompt = r'^(.*)switch:\s?$'
         self.fastreload_iosxeswitch = r'^.*Proceed with fast reload\? \[confirm\]'
-        
+
 
 class StackIosXEReloadPatterns(ReloadPatterns):
     def __init__(self):
         super().__init__()
         self.reload_entire_shelf = r'^.*?Reload the entire shelf \[confirm\]'
         self.reload_fast = r'^.*Proceed with reload fast\? \[confirm\]'
-        self.accelarating_discovery = r'^.*All switches in the stack have been discovered. Accelerating discovery'
+        # StackWise Virtual (SVL) and quad-sup chassis report "All chassis in
+        # the stack ..." while stacked switches report "All switches in the
+        # stack ...". Both indicate the stack discovery completed.
+        self.accelarating_discovery = r'^.*All (switches|chassis) in the stack have been discovered\. Accelerating discovery'
         self.proceed_prompt = r'^(.*?)Do you want to proceed\? \[y/n\]\s*$'
