@@ -161,5 +161,17 @@ class TestIosXEDisablePrompt(unittest.TestCase):
                 self.assertIsNotNone(m)
                 self.assertEqual(m.group(), expected)
 
+
+class TestIosXEConfigPrompt(unittest.TestCase):
+
+    def test_config_prompt_matches_regular_config_prompt(self):
+        pattern = IosXEPatterns().config_prompt
+        self.assertIsNotNone(re.search(pattern, 'Router(config)#'))
+        self.assertIsNotNone(re.search(pattern, 'Router(config-if)#'))
+
+    def test_config_prompt_does_not_match_breakpoint_hostname(self):
+        pattern = IosXEPatterns().config_prompt
+        self.assertIsNone(re.search(pattern, 'Router-bp(config)#'))
+
 if __name__ == '__main__':
     unittest.main()

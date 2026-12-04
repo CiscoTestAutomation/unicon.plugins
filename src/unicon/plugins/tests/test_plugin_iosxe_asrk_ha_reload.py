@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch, call
 import unicon
 from unicon import Connection
 from unicon.eal.dialogs import Dialog
-from unicon.core.errors import SubCommandFailure
+from unicon.core.errors import EOF, SubCommandFailure
 from unicon.plugins.generic.service_implementation import ReloadResult
 from unicon.plugins.iosxe.asrk.service_implementation import HAReload
 from unicon.plugins.tests.mock.mock_device_iosxe import (
@@ -111,6 +111,50 @@ class TestASRKHAReload(unittest.TestCase):
         mock_utils.is_active_standby_ready.assert_called_once()
 
         self.assertTrue(svc.result)
+
+    @patch('unicon.plugins.iosxe.asrk.service_implementation.utils')
+    @patch('unicon.plugins.iosxe.asrk.service_implementation.custom_auth_statements',
+           return_value=[])
+    @patch('unicon.eal.dialogs.Dialog.process',
+           return_value=MagicMock(match_output='reload output'))
+    def test_reload_recovers_closed_standby_console(self, mock_process,
+                                                    mock_auth, mock_utils):
+        """A dropped standby console is re-established after RP boot."""
+        mock_utils.is_active_standby_ready.return_value = True
+        con = self._make_mock_connection()
+        con.standby.spawn.sendline.side_effect = EOF(
+            'Not writable. Connection closed or not available')
+        svc = self._make_service(con)
+
+        svc.call_service(reload_command='reload')
+
+        self.assertTrue(svc.result)
+        con.disconnect.assert_called_once()
+        con.connect.assert_called_once()
+        mock_utils.is_active_standby_ready.assert_called_once()
+
+    @patch('unicon.plugins.iosxe.asrk.service_implementation.sleep')
+    @patch('unicon.plugins.iosxe.asrk.service_implementation.utils')
+    @patch('unicon.plugins.iosxe.asrk.service_implementation.custom_auth_statements',
+           return_value=[])
+    @patch('unicon.eal.dialogs.Dialog.process',
+           return_value=MagicMock(match_output='reload output'))
+    def test_reload_retries_transient_standby_reconnect(self, mock_process,
+                                                       mock_auth, mock_utils,
+                                                       mock_sleep):
+        """A transient console refusal does not fail a completed reload."""
+        mock_utils.is_active_standby_ready.return_value = True
+        con = self._make_mock_connection()
+        con.standby.spawn.sendline.side_effect = EOF(
+            'Not writable. Connection closed or not available')
+        con.connect.side_effect = [Exception('console refused'), None]
+        svc = self._make_service(con)
+
+        svc.call_service(reload_command='reload')
+
+        self.assertTrue(svc.result)
+        self.assertEqual(con.connect.call_count, 2)
+        mock_sleep.assert_called_once()
 
     @patch('unicon.plugins.iosxe.asrk.service_implementation.utils')
     @patch('unicon.plugins.iosxe.asrk.service_implementation.custom_auth_statements',

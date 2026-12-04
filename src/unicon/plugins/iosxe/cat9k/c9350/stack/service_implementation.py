@@ -143,9 +143,10 @@ class C9350StackReload(BaseService):
                 self.result = reload_cmd_output.match_output
                 self.get_service_result()
 
-                # If device reached enable or rommon state, break out of the loop
+                # A CLI prompt (enable or disable) or ROMMON ends this member's
+                # boot dialog; waiting for another prompt consumes the full timeout.
                 state = con.context.get('state')
-                if state in ('enable', 'rommon'):
+                if state in ('enable', 'disable', 'rommon'):
                     con.log.info(f"Device {con.alias} reached {state} state, breaking out of reload dialog loop")
                     break
 

@@ -11,7 +11,7 @@ class NxosPatterns(GenericPatterns):
         self.enable_prompt = r'^(.*?)([Rr]outer|[Ss]witch|%N)(?!\(boot\))(\(standby\))?(\(maint-mode\))?#\s?$'
         self.boot_prompt = r'^(.*?)([Rr]outer|[Ss]witch|%N)\(boot\)#\s?$'
         self.boot_config_prompt = r'^(.*?)([Rr]outer|[Ss]witch|%N)\(boot\)\(con\S*\)#\s?$'
-        self.config_prompt = r'^(?P<hostname00>.*?(?<!\(boot\)))(\(maint-mode\))?(?!\(boot\))\(.*?(con|cfg|ipsec-profile)\S*\)#[\s\x07]*$'
+        self.config_prompt = r'^(.*?)(?P<hostname00>\S+(?<!\(boot\)))(\(maint-mode\))?(?!\(boot\))\(.*?(con|cfg|ipsec-profile)\S*\)#[\s\x07]*$'
         self.debug_prompt = r'^(.*?)Linux\(debug\)#\s*$'
         self.sqlite_prompt = r'^(.*?)sqlite>\s*$'
         self.reboot = r'(.*?)This command will reboot the system. \(y\/n\)\?  \[n\]'

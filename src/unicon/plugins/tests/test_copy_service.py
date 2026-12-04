@@ -117,7 +117,8 @@ class TestCopyService(unittest.TestCase):
                         source_file='/cat3k_caa-bld_xyz.bin',
                         dest_file='/cat3k_caa-bld_xyz.bin',
                         timeout=9)
-        self.assertEqual(err.exception.args[0], 'Copy failed')
+        self.assertIn('cat3k_caa-bld_xyz.bin: No such file or directory',
+                      str(err.exception))
 
     def test_copy_to_usb(self):
         test_output = self.d.copy(source = 'bootflash:', dest = 'usb:',
@@ -195,7 +196,8 @@ class TestNxosCopyService(unittest.TestCase):
         self.assertIn(expected_output, test_output)
 
     def test_dns_failure(self):
-        with self.assertRaisesRegex(SubCommandFailure, "Copy error message"):
+        with self.assertRaisesRegex(
+                SubCommandFailure, "Could not resolve hostname unknownserver"):
             self.d.copy(source='scp:', dest='bootflash:',
                         server='unknownserver', source_file='/N9K/nxosgolden.bin',
                         vrf='dnsvrf', user='dnsuser', password='dnspwd')
@@ -300,7 +302,7 @@ class TestMaxAttempts(unittest.TestCase):
         self.dev.disconnect()
 
     def test_raise_bad_nw_exception(self):
-        with self.assertRaisesRegex(SubCommandFailure, 'CopyBadNetworkError'):
+        with self.assertRaisesRegex(SubCommandFailure, 'TFTP Timed out'):
             self.dev.copy(source='tftp:', source_file='/tftpboot/mdear/n7k.gbin',
                        dest='bootflash:', vrf='management', server='10.1.0.207')
 

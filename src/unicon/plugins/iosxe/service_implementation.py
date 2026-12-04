@@ -195,6 +195,12 @@ class HAConfigure(GenericHAConfigure):
         self.rules = kwargs.pop('rules', False)
         self.prompt_recovery = kwargs.get('prompt_recovery', True)
 
+        # A prior configure(..., rules=True) changes these service attributes.
+        # Restore the normal target before a later configure call (including
+        # initialization commands issued while reconnecting after a reload).
+        self.start_state = 'config'
+        self.end_state = 'enable'
+
         if self.acm_configlet:
             self.connection.state_machine.go_to('acm', self.connection.spawn,context={'acm_configlet': self.acm_configlet})
             self.start_state = 'acm'

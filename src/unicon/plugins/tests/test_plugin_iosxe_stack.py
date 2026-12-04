@@ -10,12 +10,19 @@ from pyats.topology import loader
 
 import unicon
 from unicon import Connection
+from unicon.eal.expect import Spawn
 from unicon.eal.dialogs import Statement, Dialog
 from unicon.eal.utils import ExpectMatch
 from unicon.core.errors import SubCommandFailure
 from unicon.plugins.iosxe.stack.service_implementation import StackReload
+from unicon.plugins.iosxe.stack.statemachine import StackIosXEStateMachine
+from unicon.plugins.iosxe.cat9k.stackwise_virtual import (
+    IosXECat9kStackwiseVirtualRPConnection,
+)
 from unicon.plugins.iosxe.stack.service_statements import (
+    accelarating_discovery,
     stack_press_return,
+    stack_reload_stmt_list_1,
     stack_reload_auth_stmt_list,
     stack_wait_and_enter,
 )
@@ -104,6 +111,46 @@ class TestIosXEStackConnect(unittest.TestCase):
         d.configure('no logging console')
         d.disconnect()
         md.stop()
+
+    def test_stack_reload_returns_to_config_mode_after_acm_rules(self):
+        md = MockDeviceTcpWrapperIOSXE(
+            hostname='Router', port=0,
+            state='stack_enable,stack_enable,stack_enable', stack=True)
+        md.mockdevice.mock_data['stack_enable']['commands']['acm rules'] = {
+            'new_state': 'stack_rules'}
+        md.mockdevice.mock_data['stack_rules'] = {
+            'prompt': '%N(rules)#',
+            'commands': {
+                'match mode mdt-subscription-mode command no': '',
+                'end': {'new_state': 'stack_enable'},
+            },
+        }
+        md.start()
+        connection = Connection(
+            hostname='Router',
+            start=['telnet 127.0.0.1 {}'.format(port) for port in md.ports],
+            os='iosxe', chassis_type='stack',
+            username='cisco', tacacs_password='cisco',
+            enable_password='cisco',
+            init_config_commands=['no logging console'])
+        connection.settings.STACK_POST_RELOAD_SLEEP = 0
+        connection.settings.STACK_ROMMON_SLEEP = 1
+        connection.settings.POST_RELOAD_WAIT = 1
+        try:
+            connection.connect()
+            connection.configure('match mode mdt-subscription-mode command no',
+                                 rules=True)
+            self.assertEqual(connection.configure.start_state, 'rules')
+            result, output = connection.reload(timeout=30, return_output=True)
+            self.assertTrue(result)
+            self.assertIn('All switches in the stack have been discovered',
+                          output)
+            self.assertEqual(connection.configure.start_state, 'config')
+            self.assertEqual(connection.active.state_machine.current_state,
+                             'enable')
+        finally:
+            connection.disconnect()
+            md.stop()
 
     def test_stack_connect2(self):
         md, d = get_stack_connection(
@@ -606,6 +653,30 @@ class TestIosXEStackReload(unittest.TestCase):
         d.disconnect()
         md.stop()
 
+    def test_stack_reload_dialog_exits_on_discovery(self):
+        for wording in ('switches', 'chassis'):
+            with self.subTest(discovery=wording):
+                spawn = Spawn(
+                    'mock_device_cli --os iosxe --hostname Router '
+                    '--state stack_discovery_{}'.format(wording))
+                try:
+                    result = Dialog(stack_reload_stmt_list_1).process(
+                        spawn, timeout=5, prompt_recovery=False)
+                    matched = stack_reload_stmt_list_1[result.last_match_index]
+                    self.assertIs(matched, accelarating_discovery)
+                    self.assertFalse(matched.loop_continue)
+                    self.assertIn(
+                        'All {} in the stack have been discovered. '
+                        'Accelerating discovery'.format(wording),
+                        result.match_output)
+                    # The first dialog must exit while the device is still
+                    # waiting for RETURN, before an IOS prompt is available.
+                    spawn.expect(r'Press RETURN to get started!', timeout=5)
+                    spawn.sendline()
+                    spawn.expect(r'Router>', timeout=5)
+                finally:
+                    spawn.close()
+
 class TestIosXEluginBashService(unittest.TestCase):
 
     def test_bash(self):
@@ -688,6 +759,50 @@ class TestIosXEStackUtils(unittest.TestCase):
 
 
 class TestIosXEStackRommon(unittest.TestCase):
+
+    def _test_svl_rommon(self, standby_prompt, active_prompt):
+        # SVL uses the stack ROMMON state machine and reload fixtures.
+        md = MockDeviceTcpWrapperIOSXE(
+            hostname='Router', port=0, state='stack_enable,stack_enable',
+            stack=True)
+        states = md.mockdevice.mock_data
+        original_prompts = {name: states[name]['prompt']
+                            for name in ('stack_rommon', 'stack_rommon_1')}
+        states['stack_rommon']['prompt'] = standby_prompt
+        states['stack_rommon_1']['prompt'] = active_prompt
+        con = None
+        md.start()
+        try:
+            con = Connection(
+                hostname='Router',
+                start=['telnet 127.0.0.1 {}'.format(port) for port in md.ports],
+                os='iosxe', platform='cat9k', model='c9500',
+                chassis_type='stackwise_virtual',
+                prompt_recovery=False, log_stdout=False)
+            con.connect(init_exec_commands=[], init_config_commands=[])
+            self.assertIsInstance(con, IosXECat9kStackwiseVirtualRPConnection)
+            self.assertIs(con.state_machine_class, StackIosXEStateMachine)
+            self.assertEqual(len(con.subconnections), 2)
+            for subcon in con.subconnections:
+                subcon.prompt_recovery = False
+            con.rommon(rommon_timeout=3)
+            for subcon in con.subconnections:
+                with self.subTest(console=subcon.alias):
+                    self.assertEqual(subcon.state_machine.current_state, 'rommon')
+        finally:
+            try:
+                if con is not None:
+                    con.disconnect()
+            finally:
+                md.stop()
+                for name, prompt in original_prompts.items():
+                    states[name]['prompt'] = prompt
+
+    def test_svl_rommon_switch_prompts(self):
+        self._test_svl_rommon('switch: ', 'switch: ')
+
+    def test_svl_rommon_numbered_prompts(self):
+        self._test_svl_rommon('rommon 1 > ', 'rommon 12 > ')
 
     def test_stack_rommon_mixed_states(self):
         """Test StackRommon pre_service with mixed states (rommon and enable)"""

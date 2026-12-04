@@ -29,6 +29,8 @@ from unicon.plugins.utils import AbstractTokenDiscovery, sanitize
 from unicon.plugins.tests.mock.mock_device_ios import MockDeviceTcpWrapperIOS
 from unicon.mock.mock_device import MockDevice, MockDeviceTcpWrapper
 from unicon.plugins.generic.service_implementation import (
+    Configure as GenericConfigure,
+    ContextMgrBaseService,
     Enable as GenericEnable,
     _first_line_has_corrupt_echo,
     _process_command,
@@ -56,6 +58,19 @@ from unicon.core.errors import (
     ConnectionError,
     TimeoutError,
 )
+
+
+def _mock_device_pythonwarnings():
+    warning_filters = []
+    existing = os.environ.get('PYTHONWARNINGS')
+    if existing:
+        warning_filters.append(existing)
+    warning_filters.extend([
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.misc',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:asyncssh.crypto.dsa',
+        'ignore:DSA is deprecated and support will be removed in a future release. Use a more modern signature algorithm.:UserWarning:OpenSSL.crypto',
+    ])
+    return ','.join(warning_filters)
 
 
 unicon.settings.Settings.POST_DISCONNECT_WAIT_SEC=0
@@ -210,6 +225,115 @@ class TestGenericEnable(unittest.TestCase):
         with self.assertRaisesRegex(
                 UniconAuthenticationError, 'Bad enable password'):
             enable.call_service()
+
+
+class TestContextMgrBaseService(unittest.TestCase):
+
+    def test_service_helper_uses_context_resolved_connection(self):
+        active = Mock(name='active')
+        standby = Mock(name='standby')
+        active.context = {'target': 'active'}
+        standby.context = {'target': 'standby'}
+
+        class Service(ContextMgrBaseService):
+            def configure(self, command):
+                return (self.connection.execute(command), self.context,
+                        self.handle)
+
+        service = object.__new__(Service)
+        service.connection = active
+        service.context = active.context
+        service.handle = active
+        service.get_handle = Mock(return_value=standby)
+        service.call_service(target='standby')
+        context_manager = service.result
+
+        result, context, handle = context_manager.configure('show version')
+
+        service.get_handle.assert_called_once_with('standby')
+        standby.execute.assert_called_once_with('show version')
+        active.execute.assert_not_called()
+        self.assertIs(result, standby.execute.return_value)
+        self.assertIs(context, standby.context)
+        self.assertIs(handle, standby)
+        self.assertIs(service.connection, active)
+        self.assertIs(service.context, active.context)
+        self.assertIs(service.handle, active)
+
+    def test_context_manager_resolves_service_and_connection_attributes(self):
+        connection_context = {'source': 'connection'}
+        service_context = {'source': 'service'}
+        device = SimpleNamespace(parse=lambda *args, **kwargs: 'device parse')
+        connection = SimpleNamespace(
+            context=connection_context,
+            device=device,
+            configure=lambda *args, **kwargs: 'connection configure')
+        service = SimpleNamespace(
+            context=service_context,
+            configure=lambda *args, **kwargs: 'service configure',
+            helper_value='service helper')
+        context_manager = ContextMgrBaseService.ContextMgr(
+            connection=connection,
+            service=service)
+
+        self.assertIs(context_manager.context, connection_context)
+        self.assertEqual(context_manager.configure('line vty'), 'service configure')
+        self.assertEqual(context_manager.parse('show version'), 'device parse')
+        self.assertEqual(context_manager.helper_value, 'service helper')
+
+
+class TestGenericConfigure(unittest.TestCase):
+
+    def test_configure_uses_configure_matched_retry_settings(self):
+        connection = Connection(
+            hostname='Router',
+            start=['mock_device_cli --os ios --state enable'],
+            os='ios',
+            settings={
+                'CONFIGURE_MATCHED_RETRIES': 7,
+                'CONFIGURE_MATCHED_RETRY_SLEEP': 0.25,
+            })
+        service = GenericConfigure(connection, connection.context)
+        handle = Mock()
+        handle.context = {}
+        handle.spawn.match = None
+        handle.settings = connection.settings
+        state_machine = Mock()
+        state_machine.current_state = 'config'
+        state_machine.states = []
+        state_machine.go_to.return_value = ''
+        handle.state_machine = state_machine
+        reply = Dialog([])
+
+        service.get_handle = Mock(return_value=handle)
+        service.get_sm = Mock(return_value=state_machine)
+        service.service_dialog = Mock(return_value=Dialog([]))
+        service.process_dialog_on_handle = Mock(return_value=False)
+        service.update_hostname_if_needed = Mock()
+        service.get_service_result = Mock()
+        service.prompt_recovery = False
+        service._last_config_mode = None
+
+        service.call_service('interface Loopback1', reply=reply)
+
+        service.service_dialog.assert_called_once_with(
+            handle=handle,
+            service_dialog=reply,
+            matched_retries=7,
+            matched_retry_sleep=0.25)
+
+    def test_configure_refreshes_state_from_last_matched_prompt(self):
+        service = object.__new__(GenericConfigure)
+        handle = Mock()
+        handle.spawn.match = AttrDict(
+            match_output='show running-config\r\nRouter(config-if)#')
+        config_state = AttrDict(
+            name='config', pattern=r'^Router\(config-if\)#$')
+        handle.state_machine.states = [config_state]
+
+        service.update_state_from_spawn_match(handle)
+
+        handle.state_machine.update_cur_state.assert_called_once_with('config')
 
 
 class TestPasswordHandler(unittest.TestCase):
@@ -1627,7 +1751,8 @@ class TestEscapeHandler(unittest.TestCase):
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
@@ -1662,7 +1787,8 @@ Router#"""))
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()
@@ -1696,7 +1822,8 @@ Router#"""))
                        tacacs_password='cisco',
                        enable_password='cisco',
                        settings={'ESCAPE_CHAR_CHATTY_TERM_WAIT': 3,
-                                 'ESCAPE_CHAR_PROMPT_WAIT': 3},
+                                 'ESCAPE_CHAR_PROMPT_WAIT': 3,
+                                 'ENV': {'PYTHONWARNINGS': _mock_device_pythonwarnings()}},
                        init_config_commands=[],
                        init_exec_commands=[])
         r = c.connect()

@@ -1,4 +1,4 @@
-"""Regression test for C9350 members that return to enable at different times."""
+"""Regression tests for C9350 members that return to a CLI prompt at different times."""
 
 import io
 import unittest
@@ -14,8 +14,9 @@ class Context(dict):
 
 
 class BootDialog:
-    def __init__(self, passes_until_enable):
-        self.passes_until_enable = passes_until_enable
+    def __init__(self, passes_until_prompt, final_state):
+        self.passes_until_prompt = passes_until_prompt
+        self.final_state = final_state
         self.calls = {}
 
     def __iadd__(self, other):
@@ -24,20 +25,26 @@ class BootDialog:
     def process(self, spawn, timeout, prompt_recovery, context):
         count = self.calls.get(spawn, 0) + 1
         self.calls[spawn] = count
-        if count > self.passes_until_enable[spawn]:
-            raise AssertionError("Dialog called after the enable prompt")
-        if count == self.passes_until_enable[spawn]:
-            context['state'] = 'enable'
+        if count > self.passes_until_prompt[spawn]:
+            raise AssertionError("Dialog called after the CLI prompt")
+        if count == self.passes_until_prompt[spawn]:
+            context['state'] = self.final_state
         return SimpleNamespace(match_output='boot output')
 
 
 class C9350StackReloadCompletionTest(unittest.TestCase):
     def test_each_member_stops_processing_after_enable_prompt(self):
+        self._assert_members_stop_at('enable', passes=(2, 3))
+
+    def test_each_member_stops_processing_after_disable_prompt(self):
+        self._assert_members_stop_at('disable', passes=(2, 1))
+
+    def _assert_members_stop_at(self, final_state, passes):
         peers = []
         for number in (1, 2):
             peer = MagicMock()
             peer.alias = f'peer_{number}'
-            peer.context = Context(state='enable')  # stale pre-reload state
+            peer.context = Context(state=final_state)  # stale pre-reload state
             peer.spawn = object()
             peers.append(peer)
 
@@ -52,7 +59,8 @@ class C9350StackReloadCompletionTest(unittest.TestCase):
         connection.settings.LOGIN_PROMPT = None
         connection.settings.PASSWORD_PROMPT = None
 
-        dialog = BootDialog({peers[0].spawn: 2, peers[1].spawn: 3})
+        dialog = BootDialog({peer.spawn: count for peer, count in zip(peers, passes)},
+                            final_state)
         service = object.__new__(service_implementation.C9350StackReload)
         service.connection = connection
         service.context = {}
@@ -67,8 +75,7 @@ class C9350StackReloadCompletionTest(unittest.TestCase):
              patch.object(service_implementation, 'sleep'):
             service.call_service(timeout=30)
 
-        self.assertEqual(dialog.calls[peers[0].spawn], 2)
-        self.assertEqual(dialog.calls[peers[1].spawn], 3)
+        self.assertEqual([dialog.calls[peer.spawn] for peer in peers], list(passes))
         self.assertTrue(service.result)
         connection.disconnect.assert_called_once_with()
         connection.connect.assert_called_once_with()

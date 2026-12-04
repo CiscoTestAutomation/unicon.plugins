@@ -1694,5 +1694,23 @@ class TestXRMonitorCommand(unittest.TestCase):
         )
 
 
+class TestIosXRAdminPromptPatterns(unittest.TestCase):
+
+    def test_admin_prompt_matches_sysadmin_rp(self):
+        pattern = IOSXRPatterns().admin_prompt
+        self.assertIsNotNone(re.search(pattern, 'sysadmin-vm:0_RP0#'))
+        self.assertIsNone(re.search(pattern, 'sysadmin-vm:0_#'))
+
+    def test_admin_config_prompt_matches_sysadmin_rp(self):
+        pattern = IOSXRPatterns().admin_conf_prompt
+        self.assertIsNotNone(re.search(pattern, 'sysadmin-vm:0_RP0(config)#'))
+        self.assertIsNone(re.search(pattern, 'sysadmin-vm:0_(config)#'))
+
+    def test_admin_run_prompt_matches_sysadmin_rp(self):
+        pattern = IOSXRPatterns().admin_run_prompt
+        self.assertIsNotNone(re.search(pattern, '[sysadmin-vm:0_RP0:~]$'))
+        self.assertIsNone(re.search(pattern, '[sysadmin-vm:0_:~]$'))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,9 +43,11 @@ class IOSXRPatterns(GenericPatterns):
             r'Failed\s+to\s+commit[\s\S]*?'
             r'Another\s+configuration\s+session\s+'
             r'had\s+a\s+lock\s+on\s+the\s+running\s+configuration')
-        self.admin_prompt = r'^(.*?)(?:sysadmin-vm:0_(.*)\s?#\s?$|RP/\S+\(admin\)\s?#\s?)$'
-        self.admin_conf_prompt = r'^(.*?)(?:sysadmin-vm:0_(.*)\(config.*\)\s?#\s?|RP/\S+\(admin-config(\S+)?\)\s?#\s?)$'
-        self.admin_run_prompt = r'^(.*?)(?:\[sysadmin-vm:0_.*:([\s\S]+)?\]\s?\$\s?|[\r\n]+\s?#\s?)$'
+        # sysadmin-vm:0_RP0#
+        self.admin_prompt = r'^(.*?)(?:sysadmin-vm:0_([^\(\s\r\n]+)\s?#\s?$|RP/\S+\(admin\)\s?#\s?)$'
+        # sysadmin-vm:0_RP0(config)#
+        self.admin_conf_prompt = r'^(.*?)(?:sysadmin-vm:0_([^\(\s\r\n]+)\(config.*\)\s?#\s?|RP/\S+\(admin-config(\S+)?\)\s?#\s?)$'
+        self.admin_run_prompt = r'^(.*?)(?:\[sysadmin-vm:0_[^:\]\s]+:([\s\S]+)?\]\s?\$\s?|[\r\n]+\s?#\s?)$'
         # [host:0_RP0:~]$
         # [ios:~]$
         self.admin_host_prompt = r'^(.*?)(?:\[(host|ios):.*?\]\s?\$\s?)$'

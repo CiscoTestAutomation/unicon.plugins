@@ -504,6 +504,7 @@ spitfire_bmc:
 spitfire_xr_bash:
   prompt: "[ios:/misc/scratch]$"
   commands:
+    'case $XR_EXEC in "1") echo "xr_bash";; *) echo "not xr_bash";; esac': "xr_bash\n"
     "exit":
       new_state: spitfire_enable
     "xrenv":
